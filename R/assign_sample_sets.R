@@ -77,6 +77,23 @@
 #' @param validation_mode One of \code{"train"} (the default),
 #'   \code{"test"}, or \code{"holdout"} -- where \code{sampleAlg ==
 #'   "validation"} trials are routed. See \emph{Validation trials} below.
+#' @param extra_random_algs Character vector of additional \code{sampleAlg}
+#'   values to treat exactly like \code{"random"} for the purposes of
+#'   \code{test_prop}'s train/test split -- e.g. a legacy active-sampling
+#'   label (\code{"uncertainty"}, say) whose sampling procedure turned out
+#'   not to actually differ from random, kept in \code{sampleAlg} only to
+#'   distinguish it after the fact rather than relabeled in place. Default
+#'   \code{character(0)}: only \code{"random"} trials are split, exactly the
+#'   original behavior. \strong{This is additive, not a replacement} --
+#'   \code{"random"} trials are always eligible regardless of this argument;
+#'   passing e.g. \code{"uncertainty"} does not stop \code{"random"} trials
+#'   from being split too. A real, confirmed pitfall this guards against:
+#'   without naming a legacy-but-functionally-random label here, those
+#'   trials fall through to the final \code{TRUE ~ "train"} branch below and
+#'   are \emph{always} training data, never eligible for test -- silently
+#'   shrinking the effective test pool to just the genuinely-random trials,
+#'   which can be a small fraction of the data on a dataset that mixes
+#'   labeling schemes across collection eras.
 #'
 #' @return If \code{df} is a data frame: the same data frame with an
 #'   additional character column \code{sampleSet} containing \code{"train"},
@@ -100,6 +117,11 @@
 #'
 #' # Or operate directly on a standard triplet_list, order/names preserved:
 #' assign_sample_sets(icon_triplets, test_prop = 0.2, seed = 1)
+#'
+#' # Legacy data where "uncertainty"-labeled trials turned out to be no
+#' # different from "random" ones -- treat them the same for splitting:
+#' assign_sample_sets(d, test_prop = 0.2, seed = 1,
+#'                     extra_random_algs = "uncertainty")
 #' }
 #'
 #' @importFrom magrittr %>%
@@ -108,27 +130,31 @@
 #'
 #' @export
 assign_sample_sets <- function(df, test_prop = 0.2, seed = 42,
-                                validation_mode = c("train", "test", "holdout")) {
+                                validation_mode = c("train", "test", "holdout"),
+                                extra_random_algs = character(0)) {
   validation_mode <- match.arg(validation_mode)
 
   if (is.list(df) && !is.data.frame(df)) {
     return(assign_sample_sets_list(df, test_prop = test_prop, seed = seed,
-                                    validation_mode = validation_mode))
+                                    validation_mode = validation_mode,
+                                    extra_random_algs = extra_random_algs))
   }
 
   if ("sampleSet" %in% names(df)) {
     message("Prior sampleSet values re-assigned.")
   }
 
+  random_algs <- c("random", extra_random_algs)
+
   set.seed(seed)
   df %>%
     group_by(.data$worker_id) %>%
     mutate(
       sampleSet = {
-        is_test_random <- select_test_trials(.data$sampleAlg, test_prop)
+        is_test_random <- select_test_trials(.data$sampleAlg, test_prop, random_algs)
         case_when(
           .data$sampleAlg == "check"                                        ~ NA_character_,
-          .data$sampleAlg == "random" & is_test_random                      ~ "test",
+          .data$sampleAlg %in% random_algs & is_test_random                 ~ "test",
           .data$sampleAlg == "validation" & validation_mode == "holdout"    ~ NA_character_,
           .data$sampleAlg == "validation" & validation_mode == "test"       ~ "test",
           TRUE                                                              ~ "train"
@@ -147,7 +173,8 @@ assign_sample_sets <- function(df, test_prop = 0.2, seed = 42,
 # originating list position first) so the seeded RNG draws in one
 # deterministic pass across every participant, splits back by that
 # position (not by worker_id), then strips the tag and restores names.
-assign_sample_sets_list <- function(triplet_list, test_prop, seed, validation_mode) {
+assign_sample_sets_list <- function(triplet_list, test_prop, seed, validation_mode,
+                                     extra_random_algs = character(0)) {
   if (length(triplet_list) == 0) {
     stop("'df' is an empty list.")
   }
@@ -164,18 +191,22 @@ assign_sample_sets_list <- function(triplet_list, test_prop, seed, validation_mo
   combined <- tag_and_combine_triplet_list(triplet_list)
 
   combined <- assign_sample_sets(combined, test_prop = test_prop, seed = seed,
-                                  validation_mode = validation_mode)
+                                  validation_mode = validation_mode,
+                                  extra_random_algs = extra_random_algs)
 
   split_combined_to_triplet_list(combined, names(triplet_list))
 }
 
-# Picks exactly round(test_prop * n_random) of the sampleAlg == "random"
-# entries (uniformly at random, without replacement) to be test trials --
-# an exact count per participant rather than an independent per-trial
-# Bernoulli draw, so participants with the same number of random trials get
-# the same number of test trials, not just the same expected number.
-select_test_trials <- function(sample_alg, test_prop) {
-  is_random <- sample_alg == "random"
+# Picks exactly round(test_prop * n_random) of the sample_alg entries whose
+# value is in random_algs (uniformly at random, without replacement) to be
+# test trials -- an exact count per participant rather than an independent
+# per-trial Bernoulli draw, so participants with the same number of
+# random-eligible trials get the same number of test trials, not just the
+# same expected number. random_algs defaults to "random" only, but
+# assign_sample_sets()'s extra_random_algs argument can widen this to
+# include legacy-but-functionally-random sampleAlg labels too.
+select_test_trials <- function(sample_alg, test_prop, random_algs = "random") {
+  is_random <- sample_alg %in% random_algs
   n_random  <- sum(is_random)
   n_test    <- round(test_prop * n_random)
 

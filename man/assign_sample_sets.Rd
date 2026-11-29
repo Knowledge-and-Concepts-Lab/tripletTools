@@ -8,7 +8,8 @@ assign_sample_sets(
   df,
   test_prop = 0.2,
   seed = 42,
-  validation_mode = c("train", "test", "holdout")
+  validation_mode = c("train", "test", "holdout"),
+  extra_random_algs = character(0)
 )
 }
 \arguments{
@@ -26,6 +27,24 @@ for reproducibility. Default: \code{42}.}
 \item{validation_mode}{One of \code{"train"} (the default),
 \code{"test"}, or \code{"holdout"} -- where \code{sampleAlg ==
 "validation"} trials are routed. See \emph{Validation trials} below.}
+
+\item{extra_random_algs}{Character vector of additional \code{sampleAlg}
+values to treat exactly like \code{"random"} for the purposes of
+\code{test_prop}'s train/test split -- e.g. a legacy active-sampling
+label (\code{"uncertainty"}, say) whose sampling procedure turned out
+not to actually differ from random, kept in \code{sampleAlg} only to
+distinguish it after the fact rather than relabeled in place. Default
+\code{character(0)}: only \code{"random"} trials are split, exactly the
+original behavior. \strong{This is additive, not a replacement} --
+\code{"random"} trials are always eligible regardless of this argument;
+passing e.g. \code{"uncertainty"} does not stop \code{"random"} trials
+from being split too. A real, confirmed pitfall this guards against:
+without naming a legacy-but-functionally-random label here, those
+trials fall through to the final \code{TRUE ~ "train"} branch below and
+are \emph{always} training data, never eligible for test -- silently
+shrinking the effective test pool to just the genuinely-random trials,
+which can be a small fraction of the data on a dataset that mixes
+labeling schemes across collection eras.}
 }
 \value{
 If \code{df} is a data frame: the same data frame with an
@@ -122,6 +141,11 @@ assign_sample_sets(d, test_prop = 0.2, seed = 1, validation_mode = "holdout")
 
 # Or operate directly on a standard triplet_list, order/names preserved:
 assign_sample_sets(icon_triplets, test_prop = 0.2, seed = 1)
+
+# Legacy data where "uncertainty"-labeled trials turned out to be no
+# different from "random" ones -- treat them the same for splitting:
+assign_sample_sets(d, test_prop = 0.2, seed = 1,
+                    extra_random_algs = "uncertainty")
 }
 
 }

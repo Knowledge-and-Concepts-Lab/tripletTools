@@ -156,6 +156,50 @@ test_that("no message is printed when sampleSet doesn't already exist", {
   expect_no_message(assign_sample_sets(d, test_prop = 0.3, seed = 1))
 })
 
+test_that("without extra_random_algs, a legacy non-'random' label is never eligible for test (the bug this argument fixes)", {
+  # Documents the exact failure mode found on a real legacy dataset: trials
+  # labeled under an old, since-discredited active-sampling algorithm
+  # ("uncertainty") fall through to the final TRUE ~ "train" branch and are
+  # always training data -- silently shrinking the effective test pool to
+  # just the genuinely-"random" trials.
+  d <- data.frame(worker_id = rep("p1", 20),
+                   sampleAlg = c(rep("random", 10), rep("uncertainty", 10)))
+  res <- assign_sample_sets(d, test_prop = 0.5, seed = 1)
+
+  expect_true(all(res$sampleSet[res$sampleAlg == "uncertainty"] == "train"))
+  expect_equal(sum(res$sampleSet == "test"), 5) # half of the 10 "random" trials only
+})
+
+test_that("extra_random_algs makes a legacy label eligible for test exactly like 'random'", {
+  d <- data.frame(worker_id = rep("p1", 20),
+                   sampleAlg = c(rep("random", 10), rep("uncertainty", 10)))
+  res <- assign_sample_sets(d, test_prop = 0.5, seed = 1,
+                              extra_random_algs = "uncertainty")
+
+  # Pool size is now 20 (10 random + 10 uncertainty), so test_prop = 0.5
+  # gives 10 test trials total, drawn from both labels.
+  expect_equal(sum(res$sampleSet == "test"), 10)
+  expect_true(any(res$sampleSet[res$sampleAlg == "uncertainty"] == "test"))
+  expect_true(any(res$sampleSet[res$sampleAlg == "random"] == "test"))
+})
+
+test_that("extra_random_algs is additive -- 'random' trials are still split even when another label is named", {
+  d <- data.frame(worker_id = rep("p1", 10), sampleAlg = rep("random", 10))
+  res <- assign_sample_sets(d, test_prop = 0.3, seed = 1,
+                              extra_random_algs = "uncertainty")
+  expect_equal(sum(res$sampleSet == "test"), 3)
+})
+
+test_that("extra_random_algs works through the list-input path", {
+  trips <- list(
+    p1 = data.frame(worker_id = "p1",
+                     sampleAlg = c(rep("random", 5), rep("uncertainty", 5)))
+  )
+  res <- assign_sample_sets(trips, test_prop = 0.4, seed = 1,
+                              extra_random_algs = "uncertainty")
+  expect_equal(sum(res$p1$sampleSet == "test"), 4)
+})
+
 test_that("the re-assignment message also fires through the list path", {
   trips <- list(
     p1 = data.frame(worker_id = "p1", sampleAlg = rep("random", 6),

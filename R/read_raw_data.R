@@ -109,6 +109,13 @@ normalize_response <- function(response) {
 #'   \emph{Validation trials} section for why this matters and how to
 #'   evaluate on them afterward via \code{\link{get.hoacc}}. Passed to
 #'   \code{\link{assign_sample_sets}}.
+#' @param extra_random_algs Character vector of additional \code{sampleAlg}
+#'   values to treat like \code{"random"} when splitting \code{test_prop} --
+#'   see \code{\link{assign_sample_sets}}'s argument of the same name for
+#'   why this exists (a legacy active-sampling label that turned out to be
+#'   no different from random, say). Passed to
+#'   \code{\link{assign_sample_sets}}. Default \code{character(0)}: only
+#'   \code{"random"} trials are split, the original behavior.
 #' @param stimuli_extension Character. File extension (including the leading
 #'   dot) to strip from stimulus and choice names. Default: \code{".png"}.
 #' @param worker_id_regex Character or \code{NULL}. Only used when a file has
@@ -170,6 +177,7 @@ read_raw_data <- function(
     test_prop         = 0.1,
     seed              = 42,
     validation_mode   = c("train", "test", "holdout"),
+    extra_random_algs = character(0),
     stimuli_extension = ".png",
     worker_id_regex   = NULL
 ) {
@@ -260,7 +268,8 @@ read_raw_data <- function(
     sampleAlg = f$sampleAlg
   ) %>%
     assign_sample_sets(test_prop = test_prop, seed = seed,
-                       validation_mode = validation_mode)
+                       validation_mode = validation_mode,
+                       extra_random_algs = extra_random_algs)
 
   # ── Stimulus-level mapping ─────────────────────────────
   levels_map <- data.frame(item = unique_labels) %>%
