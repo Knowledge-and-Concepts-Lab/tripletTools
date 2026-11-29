@@ -11,7 +11,8 @@ assign_sample_sets(
   df,
   test_prop = 0.2,
   seed = 42,
-  validation_mode = c("train", "test", "holdout")
+  validation_mode = c("train", "test", "holdout"),
+  extra_random_algs = character(0)
 )
 ```
 
@@ -40,6 +41,25 @@ assign_sample_sets(
   One of `"train"` (the default), `"test"`, or `"holdout"` – where
   `sampleAlg == "validation"` trials are routed. See *Validation trials*
   below.
+
+- extra_random_algs:
+
+  Character vector of additional `sampleAlg` values to treat exactly
+  like `"random"` for the purposes of `test_prop`'s train/test split –
+  e.g. a legacy active-sampling label (`"uncertainty"`, say) whose
+  sampling procedure turned out not to actually differ from random, kept
+  in `sampleAlg` only to distinguish it after the fact rather than
+  relabeled in place. Default `character(0)`: only `"random"` trials are
+  split, exactly the original behavior. **This is additive, not a
+  replacement** – `"random"` trials are always eligible regardless of
+  this argument; passing e.g. `"uncertainty"` does not stop `"random"`
+  trials from being split too. A real, confirmed pitfall this guards
+  against: without naming a legacy-but-functionally-random label here,
+  those trials fall through to the final `TRUE ~ "train"` branch below
+  and are *always* training data, never eligible for test – silently
+  shrinking the effective test pool to just the genuinely-random trials,
+  which can be a small fraction of the data on a dataset that mixes
+  labeling schemes across collection eras.
 
 ## Value
 
@@ -134,5 +154,10 @@ assign_sample_sets(d, test_prop = 0.2, seed = 1, validation_mode = "holdout")
 
 # Or operate directly on a standard triplet_list, order/names preserved:
 assign_sample_sets(icon_triplets, test_prop = 0.2, seed = 1)
+
+# Legacy data where "uncertainty"-labeled trials turned out to be no
+# different from "random" ones -- treat them the same for splitting:
+assign_sample_sets(d, test_prop = 0.2, seed = 1,
+                    extra_random_algs = "uncertainty")
 } # }
 ```

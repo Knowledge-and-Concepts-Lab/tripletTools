@@ -17,6 +17,7 @@ read_raw_data(
   test_prop = 0.1,
   seed = 42,
   validation_mode = c("train", "test", "holdout"),
+  extra_random_algs = character(0),
   stimuli_extension = ".png",
   worker_id_regex = NULL
 )
@@ -88,6 +89,18 @@ read_raw_data(
   [`get.hoacc`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/get.hoacc.md).
   Passed to
   [`assign_sample_sets`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md).
+
+- extra_random_algs:
+
+  Character vector of additional `sampleAlg` values to treat like
+  `"random"` when splitting `test_prop` – see
+  [`assign_sample_sets`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md)'s
+  argument of the same name for why this exists (a legacy
+  active-sampling label that turned out to be no different from random,
+  say). Passed to
+  [`assign_sample_sets`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md).
+  Default `character(0)`: only `"random"` trials are split, the original
+  behavior.
 
 - stimuli_extension:
 

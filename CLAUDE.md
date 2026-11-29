@@ -3928,3 +3928,68 @@ back to the returned matrices.
   0/1” error before the intended NA-dropping path ever ran – fixed by
   moving the NA-drop earlier, confirmed by a regression test with NAs in
   both `strength` and `accuracy`.
+- **Real production bug found while diagnosing weird-looking results
+  from a real Condor five-stage run on a legacy dataset (huge alpha CI,
+  stage 5 loss far worse than stage 3’s warm start, stage 5’s training
+  curve stopping while still clearly improving):
+  [`assign_sample_sets()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md)
+  silently shrank the effective test pool to a small fraction of the
+  intended size on this dataset.** `select_test_trials()` only ever
+  treated `sampleAlg == "random"` as eligible for the train/test split –
+  every other label, including this dataset’s legacy `"uncertainty"`
+  label (an old active-sampling algorithm later found to be no better
+  than random, kept as its own `sampleAlg` value rather than relabeled
+  after the fact), fell through to the final `TRUE ~ "train"` branch and
+  was *always* training data, never eligible for test.
+  [`estimate_group_alpha()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/estimate_group_alpha.md)’s
+  `alpha_test_frac` then split this already-too-small
+  `sampleSet == "test"` pool in half again, leaving only 670+670 trials
+  to profile alpha against – consistent with (though not necessarily the
+  sole explanation for) the alpha CI’s upper bound landing exactly on
+  the profiled-MLE grid’s cap (2,000,000) and the huge reported
+  interval. User diagnosed this themselves by reading through
+  [`assign_sample_sets()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md)’s
+  own logic and recognizing the mismatch with their own dataset’s
+  `sampleAlg` labeling, not something I’d have caught without that
+  domain knowledge.
+  - Fixed with a new, purely additive `extra_random_algs` argument
+    (default `character(0)`, fully backward-compatible) on
+    [`assign_sample_sets()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/assign_sample_sets.md),
+    threaded through `assign_sample_sets_list()` and
+    `select_test_trials()` (which now takes a `random_algs` vector
+    instead of a hardcoded `"random"` string) and exposed as a
+    pass-through argument on
+    [`read_raw_data()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/read_raw_data.md)
+    too. Naming it *additive* rather than a replacement was a deliberate
+    choice – passing `extra_random_algs = "uncertainty"` must not stop
+    genuine `"random"` trials from also being split, which a naive
+    “override which label counts” design would risk getting backwards.
+    New tests in `test-assign_sample_sets.R` lock down: the bug’s exact
+    failure mode as a regression test (without `extra_random_algs`, a
+    legacy label is never eligible for test); the fix (with it, the
+    label becomes eligible, pooled together with `"random"` for
+    computing the exact per-participant test count); additivity
+    (`"random"` trials still split normally even when another label is
+    named); and that the list-input path respects it too.
+  - **The stage 5 (final_final) training-curve oddity turned out to be a
+    separate, second real issue, not explained by the above**: both
+    `best_embedding_history.csv` (stage 3) and
+    `best_final_embedding_history.csv` (stage 5) score every 10 epochs,
+    which only happens when `tol_window` is configured around 1000, not
+    this package’s documented default of 10000 – and at that window
+    size, stage 5’s restarts (fit at a large fixed alpha, cold-started
+    with no warm start by design, unlike stage 4’s refits which start
+    from an already-partially-trained embedding) make real but extremely
+    slow initial progress, small enough per-epoch that no 1000-epoch
+    window ever exceeds `tolerance`, triggering early stopping almost
+    immediately – well before escaping the near-degenerate “everything
+    collapsed near the origin, every prediction ~50/50” region every
+    restart starts in. This is consistent with all 25 stage-5 restarts
+    converging to a loss of exactly `0.693147242069244` (`ln(2)`, the
+    textbook signature of a degenerate/undertrained embedding), and with
+    the training curve visually “still plummeting” when it stopped – it
+    was still improving, just too slowly to clear the tolerance bar
+    within the (too-short) patience window. Flagged to the user as a
+    separate, still-open thing to check in their own `params.yml`’s
+    `tol_window`/`final_final_fit` settings before their next Condor
+    run, not something fixed in this pass.

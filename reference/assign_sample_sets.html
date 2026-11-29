@@ -60,7 +60,8 @@ both sets.</p>
 <span>  <span class="va">df</span>,</span>
 <span>  test_prop <span class="op">=</span> <span class="fl">0.2</span>,</span>
 <span>  seed <span class="op">=</span> <span class="fl">42</span>,</span>
-<span>  validation_mode <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"train"</span>, <span class="st">"test"</span>, <span class="st">"holdout"</span><span class="op">)</span></span>
+<span>  validation_mode <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"train"</span>, <span class="st">"test"</span>, <span class="st">"holdout"</span><span class="op">)</span>,</span>
+<span>  extra_random_algs <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/character.html" class="external-link">character</a></span><span class="op">(</span><span class="fl">0</span><span class="op">)</span></span>
 <span><span class="op">)</span></span></code></pre></div>
     </div>
 
@@ -89,6 +90,26 @@ for reproducibility. Default: <code>42</code>.</p></dd>
 <dd><p>One of <code>"train"</code> (the default),
 <code>"test"</code>, or <code>"holdout"</code> – where <code>sampleAlg ==
 "validation"</code> trials are routed. See <em>Validation trials</em> below.</p></dd>
+
+
+<dt id="arg-extra-random-algs">extra_random_algs<a class="anchor" aria-label="anchor" href="#arg-extra-random-algs"></a></dt>
+<dd><p>Character vector of additional <code>sampleAlg</code>
+values to treat exactly like <code>"random"</code> for the purposes of
+<code>test_prop</code>'s train/test split – e.g. a legacy active-sampling
+label (<code>"uncertainty"</code>, say) whose sampling procedure turned out
+not to actually differ from random, kept in <code>sampleAlg</code> only to
+distinguish it after the fact rather than relabeled in place. Default
+<code>character(0)</code>: only <code>"random"</code> trials are split, exactly the
+original behavior. <strong>This is additive, not a replacement</strong> –
+<code>"random"</code> trials are always eligible regardless of this argument;
+passing e.g. <code>"uncertainty"</code> does not stop <code>"random"</code> trials
+from being split too. A real, confirmed pitfall this guards against:
+without naming a legacy-but-functionally-random label here, those
+trials fall through to the final <code>TRUE ~ "train"</code> branch below and
+are <em>always</em> training data, never eligible for test – silently
+shrinking the effective test pool to just the genuinely-random trials,
+which can be a small fraction of the data on a dataset that mixes
+labeling schemes across collection eras.</p></dd>
 
 </dl></div>
     <div class="section level2">
@@ -185,6 +206,11 @@ gives the same per-row <code>sampleSet</code> values.</p>
 <span class="r-in"><span></span></span>
 <span class="r-in"><span><span class="co"># Or operate directly on a standard triplet_list, order/names preserved:</span></span></span>
 <span class="r-in"><span><span class="fu">assign_sample_sets</span><span class="op">(</span><span class="va">icon_triplets</span>, test_prop <span class="op">=</span> <span class="fl">0.2</span>, seed <span class="op">=</span> <span class="fl">1</span><span class="op">)</span></span></span>
+<span class="r-in"><span></span></span>
+<span class="r-in"><span><span class="co"># Legacy data where "uncertainty"-labeled trials turned out to be no</span></span></span>
+<span class="r-in"><span><span class="co"># different from "random" ones -- treat them the same for splitting:</span></span></span>
+<span class="r-in"><span><span class="fu">assign_sample_sets</span><span class="op">(</span><span class="va">d</span>, test_prop <span class="op">=</span> <span class="fl">0.2</span>, seed <span class="op">=</span> <span class="fl">1</span>,</span></span>
+<span class="r-in"><span>                    extra_random_algs <span class="op">=</span> <span class="st">"uncertainty"</span><span class="op">)</span></span></span>
 <span class="r-in"><span><span class="op">}</span> <span class="co"># }</span></span></span>
 <span class="r-in"><span></span></span>
 </code></pre></div>
