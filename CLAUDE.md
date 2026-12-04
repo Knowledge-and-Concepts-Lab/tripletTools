@@ -3993,3 +3993,155 @@ back to the returned matrices.
     separate, still-open thing to check in their own `params.yml`’s
     `tol_window`/`final_final_fit` settings before their next Condor
     run, not something fixed in this pass.
+- **[`model.nll()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.nll.md)**
+  (new, `R/model_nll.R`) – companion to
+  [`model.strength()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.strength.md)‘s
+  `alpha` path, for the user’s follow-up question: given a fixed
+  embedding, a fixed choice-model `alpha` (default `1`, crowd-kernel
+  `mu = 1`), and a set of held-out triplets, what is the total negative
+  log-likelihood of the triplets’ *actual* `Answer` values (not just the
+  proportion predicted correctly, which
+  [`get.hoacc()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/get.hoacc.md)
+  already reports)? Reuses `model_strength.R`‘s existing internal
+  `tste_closer_prob(d1_sq, d2_sq, alpha)` helper directly (same package
+  namespace, no need to redefine it) – but calls it with the
+  *actually-chosen* item’s squared distance first, not whichever option
+  the embedding predicts, since
+  [`model.strength()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.strength.md)’s
+  own `max(p1, 1-p1)` wrapping deliberately discards which option was
+  predicted in favor of “the predicted winner’s” probability, which is
+  the wrong quantity for scoring a real observed response (an embedding
+  that gets a triplet wrong must still get a well-defined, correctly
+  large NLL penalty, not be scored by its own prediction).
+  `per_trial = FALSE` (default) returns the summed NLL across `vdat`’s
+  rows; `per_trial = TRUE` returns the per-triplet vector. Like
+  [`model.strength()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.strength.md)’s
+  `alpha` path, no scale parameter is fit – the embedding’s distances
+  are used as-is, deliberately simpler than
+  [`estimate_group_alpha()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/estimate_group_alpha.md)/`ckl_validation_eval()`’s
+  own profiled-log-scale machinery, which is needed there only because
+  those functions compare an embedding against trials it wasn’t
+  necessarily fit on. New test file `test-model_nll.R`: a hand-computed
+  single-trial check against the raw TSTE formula; a cross-check against
+  [`model.strength()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.strength.md)’s
+  predicted-winner probability (`exp(-nll)` equals that probability when
+  the prediction is correct, and its complement when it’s wrong –
+  confirms both functions’ probabilities are consistent, just indexed
+  differently); default-alpha and finite/non-negative-NLL checks across
+  a range of alphas; clear errors on a missing `Answer` column or an
+  `Answer` that matches neither `Left` nor `Right`; and an
+  `isemb = FALSE` distance-matrix equivalence check. Full suite re-run
+  clean (819 passed).
+- **`condor_group_diff_workflow.py` gained a `fit_mode: "joint"` option
+  and a second, complementary discrepancy statistic, for comparing two
+  large real groups (men vs. women, a 451-item/~22k-triplet-per-group
+  “Foods” dataset) whose own production embeddings were fit via the
+  *full* joint alpha-estimation procedure (men alpha=2.14, women
+  alpha=3.51, Procrustes correlation 0.70), not a plain alpha=1 fit.**
+  The existing workflow only ever fit each (replicate, side) with a
+  single
+  [`run_group_embedding_from_list()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/run_group_embedding_from_list.md)
+  call at the crowd-kernel default – a real methodological mismatch
+  against the real groups’ own fits, since the null distribution never
+  captures the additional fitting variability
+  [`estimate_group_alpha()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/estimate_group_alpha.md)‘s
+  coordinate ascent introduces, nor gives any way to ask whether the two
+  groups’ *alphas* differ more than chance. Separately, with 451 items a
+  single aggregate Procrustes correlation can be diluted by a small
+  subset of genuinely-discrepant items –
+  [`find_discrepant_items()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/find_discrepant_items.md)’s
+  existing alignment-free per-item ranking gives a natural complementary
+  statistic (mean correlation of the `m` most-discrepant items, `m`
+  fixed in advance so it’s a valid extreme-order-statistic permutation
+  test), computed from the same null replicates.
+  - `condor_group_fit.R` gained `--fit_mode=alpha1|joint` (default
+    `alpha1`, original behavior unchanged) plus
+    always-required-but-mode-conditional
+    `--final_seed`/`--alpha_test_frac`/`--max_outer`/`--tol_log_alpha`
+    (same “always pass everything” convention `condor_fit.R`’s own stage
+    dispatch already established). `joint` mode chains, in one job (no
+    restart grid at any step – same rationale `condor_fit.R`’s own
+    `--stage=alpha` already documents: one embedding, one alpha, nothing
+    to parallelize within the step), exactly `condor_workflow.py`’s
+    stages 3-5 /
+    [`run_group_embedding_workflow()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/run_group_embedding_workflow.md)’s
+    steps 2-4:
+    [`run_group_embedding_from_list()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/run_group_embedding_from_list.md)
+    alpha=1 warm start -\>
+    [`estimate_group_alpha()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/estimate_group_alpha.md)
+    coordinate ascent -\>
+    [`fold_alpha_test_to_train()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/fold_alpha_test_to_train.md)
+    -\> `fit_group_embedding_restarts_at_alpha(..., n_restarts = 1L)` at
+    a deliberately distinct `--final_seed` (not the warm-start’s own
+    seed, so the production restart isn’t just re-running the identical
+    initialization). Both modes now also write a small companion
+    `<embedding>_alpha.csv` (alpha, log_alpha, ci_lo, ci_hi, n_test_fit,
+    n_alpha_test) – fixed at alpha=1 with NA CI/n fields in `alpha1`
+    mode – so the Python orchestrator can read one consistent shape
+    regardless of mode and compute each replicate’s alpha difference
+    directly from already-on-disk files, with no extra Condor job.
+  - `condor_group_compare.R` gained a required `--m` argument and now
+    writes `bottom_m_mean_correlation` (via
+    `find_discrepant_items(emb_a, emb_b, k = m)$correlation` – already
+    returned sorted ascending by discrepancy, so no separate
+    full-ranking-then-slice step is needed) alongside the renamed
+    `procrustes_correlation` (deliberate breaking rename, same “small
+    lab-internal package” precedent as several earlier renames in this
+    file).
+  - `condor_group_diff_workflow.py`: `submit_jobs_with_retry()` gained
+    the same `extra_outputs(job)` parameter already added to
+    `condor_recovery_sweep_workflow.py`’s own copy (ported directly,
+    matching the self-contained-per-workflow duplication convention) –
+    without it, the new `_alpha.csv` companion file would be exposed to
+    the exact same file-transfer-overload failure mode documented for
+    the main embedding file, with nothing ever checking for or retrying
+    it. New `permutation_p_value_high()` (opposite tail from the
+    existing `permutation_p_value()`) scores `alpha_diff`: a genuine
+    choice-model-shape difference should make the true split’s
+    `|alpha_diff|` unusually *large* relative to the null, not small –
+    the reverse direction from the two embedding-geometry statistics,
+    which are tested low-tail (true groups disagree *more* than random
+    partitions). New `read_fit_alphas()` reads every `_alpha.csv`
+    written by Stage 1 into a plain `{(replicate_id, side): alpha}`
+    dict, entirely locally – no Condor round-trip needed, since each
+    side’s alpha is already sitting on disk once Stage 1 finishes.
+    `null_distribution.csv`/`summary.csv`/`run_manifest.txt` all
+    expanded to report all three statistics and their (two
+    different-tailed) p-values; the manifest prints an explicit note
+    when `fit_mode: alpha1` that the `alpha_diff` p-value is not
+    meaningful (fixed at 0 for every replicate in that mode).
+  - `group_diff_params_template.yml` gained `fit_mode` (default
+    `alpha1`), `m` (default 10), and
+    `alpha_test_frac`/`max_outer`/`tol_log_alpha` (used only in `joint`
+    mode), each documented in place, plus a cost note on
+    `n_permutations` grounded in real timing data gathered from two
+    already-completed Foods production runs
+    (`Foods/condor/men_condor_output`/`women_condor_output`): Stage 4
+    (alpha coordinate ascent) is the dominant, non-parallelizable
+    per-side cost (~184-210 min out of a ~6-6.5 hour total per side), so
+    `fit_mode: joint` multiplies each fit job’s own wall-clock time, not
+    the job count – with enough free execute slots, total wall-clock for
+    the whole run is close to that one-side duration regardless of
+    `n_permutations`, but real pool contention and the
+    file-transfer-overload issue above can push it well past that.
+  - New Python unit tests (`test_condor_group_diff_workflow.py`):
+    `TestPermutationPValueHigh` (mirrors the existing
+    `TestPermutationPValue`, opposite tail), `TestReadFitAlphas`, and
+    two new `TestSubmitJobsWithRetry` cases covering `extra_outputs` (a
+    missing companion file triggers a retry even though the main output
+    landed; `extra_outputs=None` reproduces the exact prior behavior).
+    Consistent with this file’s own established scope for this test
+    suite, `main()`-level aggregation (combining the fit- and
+    compare-stage results, computing the three p-values) is not
+    unit-tested – no test here exercises `main()` or a full stage-runner
+    function end-to-end; that would need a real cluster or a much
+    heavier mocked-subprocess test, which this suite has never carried
+    for either orchestrator stage.
+  - **Not yet done**: an actual Condor deployment of `fit_mode: joint`
+    against the real Foods men/women data (this was built and reviewed
+    as a sketch, per the user’s own request, before being run against
+    real data) and `README_group_diff.md`’s deployment walkthrough
+    (updated for the new config fields and output columns, but not
+    re-verified against a real run the way the
+    dimensionality/joint-manifold workflow READMEs were after their own
+    first real deployments).

@@ -827,14 +827,40 @@ full interpretation.</p>
 </h2>
 <p><code>condor_group_diff_workflow.py</code> tests whether two
 participant groups’ embeddings differ reliably: it fits a separate
-embedding for each true group, measures their Procrustes correlation,
-and compares that to a null distribution built from many random
-re-partitions of the pooled participants — <strong>matched to the true
-groups’ sizes</strong>, not a blanket 50/50 split, since embedding
-quality depends on how much data went into a fit. See
-<code><a href="../reference/group_difference_test.html">?group_difference_test</a></code> for the full statistical rationale
-(this workflow is its large-scale Condor companion, same logic,
-independent implementation).</p>
+embedding for each true group and compares that to a null distribution
+built from many random re-partitions of the pooled participants —
+<strong>matched to the true groups’ sizes</strong>, not a blanket 50/50
+split, since embedding quality depends on how much data went into a fit.
+See <code><a href="../reference/group_difference_test.html">?group_difference_test</a></code> for the full statistical
+rationale of the Procrustes statistic (this workflow is its large-scale
+Condor companion, same logic, independent implementation).</p>
+<p>Three complementary statistics are computed for every replicate
+against the same null distribution: an aggregate <strong>Procrustes
+correlation</strong> across every item (tested low-tail — unusually
+<em>low</em> vs. random partitions is evidence of a real difference);
+the mean correlation of the <strong><code>m</code> most-discrepant
+items</strong> (<code><a href="../reference/find_discrepant_items.html">find_discrepant_items()</a></code>, no shared
+alignment step, so a difference concentrated in a handful of items
+doesn’t get diluted by a large item set — also tested low-tail); and the
+<strong>difference between the two sides’ selected choice-model
+alphas</strong> (<code>alpha_diff</code>, tested high-tail on
+<code>abs(alpha_diff)</code> — the opposite direction from the other
+two, since a genuine choice-model-shape difference should make it
+unusually <em>large</em>, not small).</p>
+<p><code>alpha_diff</code> is only meaningful when
+<code>fit_mode: joint</code> (the config’s default, <code>alpha1</code>,
+fixes alpha = 1 on both sides of every replicate, so it’s identically
+0). Use <code>joint</code> mode when the real groups being compared were
+themselves fit via the full <code><a href="../reference/estimate_group_alpha.html">estimate_group_alpha()</a></code>
+procedure rather than a plain crowd-kernel fit — matching the null
+distribution’s fitting procedure to the real groups’ own is what makes
+the comparison valid in the first place, and it’s also the only way
+<code>alpha_diff</code> has anything to say. <code>joint</code> mode
+doesn’t change the job <em>count</em> (each side of each replicate is
+still one Condor job), only each fit job’s own wall-clock time — see
+<code>group_diff_params_template.yml</code>’s own comment on
+<code>n_permutations</code> for real timing from a production
+deployment.</p>
 <p><strong>This workflow needs two R scripts</strong>
 (<code>condor_group_fit.R</code> and
 <code>condor_group_compare.R</code>), not one — easy to under-count by
@@ -869,10 +895,13 @@ selection with the group-difference test itself.</p>
 <div class="sourceCode" id="cb19"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb19-1"><a href="#cb19-1" tabindex="-1"></a><span class="ex">python3</span> condor_group_diff_workflow.py triplet_data.csv group_labels.csv my_params.yml</span></code></pre></div>
 <p>This runs in two Condor stages — Stage 1 fits one embedding per
 (replicate, side) pair (the true split contributes 2, each of
-<code>n_permutations</code> null replicates contributes 2 more), waits
-for all of them, then Stage 2 computes one Procrustes comparison per
-replicate — followed by local aggregation. Outputs in
-<code>output_dir</code>:</p>
+<code>n_permutations</code> null replicates contributes 2 more;
+<code>fit_mode: joint</code>’s coordinate-ascent alpha estimation runs
+inside this same job, not as a separate stage), waits for all of them,
+then Stage 2 computes both comparison statistics per replicate —
+followed by local aggregation (including <code>alpha_diff</code>, read
+directly from Stage 1’s own output files, no extra Condor job needed).
+Outputs in <code>output_dir</code>:</p>
 <table class="table">
 <colgroup>
 <col width="50%">
@@ -888,24 +917,33 @@ replicate — followed by local aggregation. Outputs in
 <td>Every fitted embedding (true split = replicate 0)</td>
 </tr>
 <tr class="even">
-<td><code>stage2_compare/compare_N.csv</code></td>
-<td>Each replicate’s Procrustes correlation</td>
+<td><code>stage1_fit/embedding_repN_side{A,B}_alpha.csv</code></td>
+<td>Each side’s selected alpha (fixed at 1 under
+<code>fit_mode: alpha1</code>)</td>
 </tr>
 <tr class="odd">
-<td><code>null_distribution.csv</code></td>
-<td>All <code>1 + n_permutations</code> correlations, with an
-<code>is_true</code> flag</td>
+<td><code>stage2_compare/compare_N.csv</code></td>
+<td>Each replicate’s
+<code>procrustes_correlation</code>/<code>bottom_m_mean_correlation</code>
+</td>
 </tr>
 <tr class="even">
-<td><code>summary.csv</code></td>
-<td>
-<code>observed_correlation</code>, <code>p_value</code>, and
-null-distribution mean/SD</td>
+<td><code>null_distribution.csv</code></td>
+<td>All <code>1 + n_permutations</code> replicates’ statistics
+(including
+<code>alpha_a</code>/<code>alpha_b</code>/<code>alpha_diff</code>), with
+an <code>is_true</code> flag</td>
 </tr>
 <tr class="odd">
+<td><code>summary.csv</code></td>
+<td>Observed values, null-distribution means, and p-values for all three
+statistics</td>
+</tr>
+<tr class="even">
 <td><code>run_manifest.txt</code></td>
-<td>Group sizes, <code>d</code>, <code>n_permutations</code>, the final
-result, container image, for provenance</td>
+<td>Group sizes, <code>d</code>, <code>fit_mode</code>, <code>m</code>,
+<code>n_permutations</code>, the final results, container image, for
+provenance</td>
 </tr>
 </tbody>
 </table>

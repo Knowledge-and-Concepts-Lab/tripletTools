@@ -144,6 +144,10 @@
 - [`matrix_rank()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/matrix_rank.md)
   : Effective (numerical) rank of a matrix
 
+- [`model.nll()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.nll.md)
+  : Negative log-likelihood of triplet data under an embedding + choice
+  model
+
 - [`model.strength()`](https://knowledge-and-concepts-lab.github.io/tripletTools/reference/model.strength.md)
   : Get model strength
 
