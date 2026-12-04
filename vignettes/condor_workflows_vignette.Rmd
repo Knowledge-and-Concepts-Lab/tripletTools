@@ -335,7 +335,11 @@ A rising `mean_accuracy`/falling `mean_loss` that's still climbing steeply at `f
 
 ## Workflow 2: Group-difference permutation test
 
-`condor_group_diff_workflow.py` tests whether two participant groups' embeddings differ reliably: it fits a separate embedding for each true group, measures their Procrustes correlation, and compares that to a null distribution built from many random re-partitions of the pooled participants — **matched to the true groups' sizes**, not a blanket 50/50 split, since embedding quality depends on how much data went into a fit. See `?group_difference_test` for the full statistical rationale (this workflow is its large-scale Condor companion, same logic, independent implementation).
+`condor_group_diff_workflow.py` tests whether two participant groups' embeddings differ reliably: it fits a separate embedding for each true group and compares that to a null distribution built from many random re-partitions of the pooled participants — **matched to the true groups' sizes**, not a blanket 50/50 split, since embedding quality depends on how much data went into a fit. See `?group_difference_test` for the full statistical rationale of the Procrustes statistic (this workflow is its large-scale Condor companion, same logic, independent implementation).
+
+Three complementary statistics are computed for every replicate against the same null distribution: an aggregate **Procrustes correlation** across every item (tested low-tail — unusually *low* vs. random partitions is evidence of a real difference); the mean correlation of the **`m` most-discrepant items** (`find_discrepant_items()`, no shared alignment step, so a difference concentrated in a handful of items doesn't get diluted by a large item set — also tested low-tail); and the **difference between the two sides' selected choice-model alphas** (`alpha_diff`, tested high-tail on `abs(alpha_diff)` — the opposite direction from the other two, since a genuine choice-model-shape difference should make it unusually *large*, not small).
+
+`alpha_diff` is only meaningful when `fit_mode: joint` (the config's default, `alpha1`, fixes alpha = 1 on both sides of every replicate, so it's identically 0). Use `joint` mode when the real groups being compared were themselves fit via the full `estimate_group_alpha()` procedure rather than a plain crowd-kernel fit — matching the null distribution's fitting procedure to the real groups' own is what makes the comparison valid in the first place, and it's also the only way `alpha_diff` has anything to say. `joint` mode doesn't change the job *count* (each side of each replicate is still one Condor job), only each fit job's own wall-clock time — see `group_diff_params_template.yml`'s own comment on `n_permutations` for real timing from a production deployment.
 
 **This workflow needs two R scripts** (`condor_group_fit.R` and `condor_group_compare.R`), not one — easy to under-count by analogy to Workflow 1's single `condor_fit.R`. Both must be present alongside `condor_group_diff_workflow.py`, which is already guaranteed if you sparse-cloned `inst/condor/` as a whole.
 
@@ -360,15 +364,16 @@ A rising `mean_accuracy`/falling `mean_loss` that's still climbing steeply at `f
 python3 condor_group_diff_workflow.py triplet_data.csv group_labels.csv my_params.yml
 ```
 
-This runs in two Condor stages — Stage 1 fits one embedding per (replicate, side) pair (the true split contributes 2, each of `n_permutations` null replicates contributes 2 more), waits for all of them, then Stage 2 computes one Procrustes comparison per replicate — followed by local aggregation. Outputs in `output_dir`:
+This runs in two Condor stages — Stage 1 fits one embedding per (replicate, side) pair (the true split contributes 2, each of `n_permutations` null replicates contributes 2 more; `fit_mode: joint`'s coordinate-ascent alpha estimation runs inside this same job, not as a separate stage), waits for all of them, then Stage 2 computes both comparison statistics per replicate — followed by local aggregation (including `alpha_diff`, read directly from Stage 1's own output files, no extra Condor job needed). Outputs in `output_dir`:
 
 | File | Contents |
 |---|---|
 | `stage1_fit/embedding_repN_side{A,B}.csv` | Every fitted embedding (true split = replicate 0) |
-| `stage2_compare/compare_N.csv` | Each replicate's Procrustes correlation |
-| `null_distribution.csv` | All `1 + n_permutations` correlations, with an `is_true` flag |
-| `summary.csv` | `observed_correlation`, `p_value`, and null-distribution mean/SD |
-| `run_manifest.txt` | Group sizes, `d`, `n_permutations`, the final result, container image, for provenance |
+| `stage1_fit/embedding_repN_side{A,B}_alpha.csv` | Each side's selected alpha (fixed at 1 under `fit_mode: alpha1`) |
+| `stage2_compare/compare_N.csv` | Each replicate's `procrustes_correlation`/`bottom_m_mean_correlation` |
+| `null_distribution.csv` | All `1 + n_permutations` replicates' statistics (including `alpha_a`/`alpha_b`/`alpha_diff`), with an `is_true` flag |
+| `summary.csv` | Observed values, null-distribution means, and p-values for all three statistics |
+| `run_manifest.txt` | Group sizes, `d`, `fit_mode`, `m`, `n_permutations`, the final results, container image, for provenance |
 
 ---
 

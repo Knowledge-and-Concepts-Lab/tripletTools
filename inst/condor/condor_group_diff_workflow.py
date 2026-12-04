@@ -2,36 +2,57 @@
 """tripletTools group-difference Condor workflow driver (Python orchestrator).
 
 Tests whether two participant groups' embeddings differ reliably: fits a
-separate group embedding for each true group and measures their Procrustes
-correlation, then compares that to a null distribution built by repeatedly
+separate group embedding for each true group and measures how much they
+disagree, then compares that to a null distribution built by repeatedly
 re-partitioning the pooled participants at random -- preserving the true
-groups' sizes -- and measuring the same correlation between the resulting
-pseudo-groups. If the true groups align reliably *worse* than same-sized
+groups' sizes -- and measuring the same statistics between the resulting
+pseudo-groups. If the true groups disagree reliably *more* than same-sized
 random partitions do, that's evidence the groups differ in how they
 represent the items, beyond ordinary between-participant variability.
 
 This is the large-scale companion to the local R function
-group_difference_test() (same statistical procedure: same size-matched
-null partitioning, same one-sided p-value) -- see that function's
-documentation for the full rationale. The two are independent
-implementations of the same procedure, not guaranteed to reproduce
-identical numbers given "the same" seed (participant partitioning uses
-Python's random module here, R's sample() there) -- only the same logic.
+group_difference_test() (same statistical procedure for the Procrustes
+statistic: same size-matched null partitioning, same one-sided p-value) --
+see that function's documentation for the full rationale. The two are
+independent implementations of the same procedure, not guaranteed to
+reproduce identical numbers given "the same" seed (participant partitioning
+uses Python's random module here, R's sample() there) -- only the same
+logic.
 
 Runs, on an HTCondor cluster, in two stages:
   1. Fit: one job per (replicate, side) pair -- the true split contributes
      2 jobs (real group 1, real group 2), and each of n_permutations null
      replicates contributes 2 more (pseudo-side A, pseudo-side B). All
-     submitted together as a single queue block.
+     submitted together as a single queue block. Each job writes both its
+     fitted embedding and (fit_mode: "joint" only) the choice-model alpha
+     selected for that side.
   2. Compare: one job per replicate (1 + n_permutations jobs), each reading
-     that replicate's two just-fitted embeddings and computing their
-     Procrustes correlation via get.rep.dist(). Only submitted after every
-     fit job has completed.
+     that replicate's two just-fitted embeddings and computing two
+     complementary discrepancy statistics (see "Statistics" below). Only
+     submitted after every fit job has completed.
 
 Every job runs condor_group_fit.R / condor_group_compare.R (in this same
 directory) inside the tripletTools container image via HTCondor's
 container universe -- no R installation is needed on the submit node, only
 Python and this script.
+
+Statistics (one null distribution built jointly for all three, from the
+same replicates):
+  - procrustes_correlation: a single aggregate Procrustes correlation
+    across every item. Can be diluted on a large item set if only a small
+    subset of items actually differ between groups -- tested low-tail
+    (true groups disagree *more* than random partitions).
+  - bottom_m_mean_correlation: mean correlation of the `m` most-discrepant
+    items (find_discrepant_items(), fixed `m`, no shared alignment step) --
+    a complementary, localized-difference statistic, also tested low-tail.
+  - alpha_diff: the two sides' selected choice-model alphas can differ even
+    when the embeddings' geometry agrees well. Only meaningful when
+    fit_mode: "joint" (alpha1 mode fixes alpha = 1 for every side, so
+    alpha_diff is identically 0 everywhere and this statistic is
+    uninformative) -- tested HIGH-tail on |alpha_diff|, the opposite
+    direction from the other two: a genuine difference in choice-model
+    shape should make the true split's |alpha_diff| unusually *large*
+    relative to the null, not small.
 
 Usage:
     python3 condor_group_diff_workflow.py <triplet_data.csv> <group_labels.csv> <params.yml>
@@ -198,10 +219,24 @@ def build_replicates(worker_ids, true_groups, n1, n2, n_permutations, seed):
 def permutation_p_value(observed, null_values):
     """One-sided permutation p-value: small when `observed` sits in the
     extreme *low* tail of the null distribution -- the direction that
-    indicates the true groups align reliably worse than random partitions
-    of the same sizes do."""
+    indicates the true groups disagree reliably more than random partitions
+    of the same sizes do (used for procrustes_correlation and
+    bottom_m_mean_correlation: lower means less alike)."""
     n = len(null_values)
     n_as_extreme = sum(1 for x in null_values if x <= observed)
+    return (1 + n_as_extreme) / (1 + n)
+
+
+def permutation_p_value_high(observed, null_values):
+    """One-sided permutation p-value, opposite tail from
+    permutation_p_value(): small when `observed` sits in the extreme *high*
+    tail of the null distribution. Used for |alpha_diff| -- a genuine
+    choice-model-shape difference should make the true split's alpha
+    difference unusually *large* relative to same-sized random partitions,
+    not small, the reverse direction from the two embedding-geometry
+    statistics above."""
+    n = len(null_values)
+    n_as_extreme = sum(1 for x in null_values if x >= observed)
     return (1 + n_as_extreme) / (1 + n)
 
 
@@ -316,9 +351,9 @@ def queue_from_block(varnames, rows):
 
 
 def submit_jobs_with_retry(stage_dir, jobs, output_col, build_and_submit, label,
-                            batch_size=None, max_retries=5):
-    """Submit `jobs`, verify every job's expected output file actually came
-    back, and resubmit just the ones that didn't -- up to `max_retries`
+                            batch_size=None, max_retries=5, extra_outputs=None):
+    """Submit `jobs`, verify every job's expected output file(s) actually
+    came back, and resubmit just the ones that didn't -- up to `max_retries`
     additional attempts -- before failing with a clear error naming exactly
     which ones never produced valid output.
 
@@ -338,6 +373,15 @@ def submit_jobs_with_retry(stage_dir, jobs, output_col, build_and_submit, label,
     submit file for exactly those jobs and block until they finish (i.e. an
     ordinary write_submit_file() + submit_and_wait() call).
 
+    `extra_outputs(job)`, if given, returns a list of additional Path
+    objects (besides the main `output_col` file) that must also exist and
+    be non-empty for the job to count as successful -- e.g. fit_mode:
+    "joint"'s companion "<embedding>_alpha.csv" file, which carries each
+    side's selected alpha and would otherwise be exposed to the exact same
+    file-transfer-overload failure mode as the embedding file itself without
+    ever being checked for it (ported from condor_recovery_sweep_workflow.py's
+    identical fix for its own companion history-file output).
+
     `batch_size`, if set, splits `jobs` into sequential chunks submitted (and
     retried) one at a time instead of all at once -- capping how many jobs
     can possibly finish in the same narrow window in the first place, which
@@ -345,8 +389,14 @@ def submit_jobs_with_retry(stage_dir, jobs, output_col, build_and_submit, label,
     just cleaning up after it. Default `None` preserves the original
     single-submission behavior.
     """
-    def output_path(job):
-        return stage_dir / job[output_col]
+    def output_paths(job):
+        paths = [stage_dir / job[output_col]]
+        if extra_outputs is not None:
+            paths.extend(extra_outputs(job))
+        return paths
+
+    def is_bad(path):
+        return not path.exists() or path.stat().st_size == 0
 
     batches = [jobs] if not batch_size else [
         jobs[i:i + batch_size] for i in range(0, len(jobs), batch_size)
@@ -356,8 +406,7 @@ def submit_jobs_with_retry(stage_dir, jobs, output_col, build_and_submit, label,
         remaining = batch
         for attempt in range(1, max_retries + 2):
             build_and_submit(remaining)
-            missing = [j for j in remaining
-                       if not output_path(j).exists() or output_path(j).stat().st_size == 0]
+            missing = [j for j in remaining if any(is_bad(p) for p in output_paths(j))]
             if not missing:
                 break
             batch_note = f" (batch {batch_num}/{len(batches)})" if batch_size else ""
@@ -387,35 +436,49 @@ def run_fit_stage(work_dir, replicates, fieldnames, rows, config, resources,
 
     rows_by_worker = group_rows_by_worker(rows)
 
-    d            = config["d"]
-    max_epochs   = get_config(config, "max_epochs", 50000)
-    tolerance    = get_config(config, "tolerance", 1e-4)
-    tol_window   = get_config(config, "tol_window", 10000)
-    device       = get_config(config, "device", "cpu")
-    geometry     = get_config(config, "geometry", "euclidean")
-    radius       = get_config(config, "radius", 1)
-    norm_penalty = get_config(config, "norm_penalty", 0)
-    seed         = int(config.get("seed", 1))
+    d               = config["d"]
+    max_epochs      = get_config(config, "max_epochs", 50000)
+    tolerance       = get_config(config, "tolerance", 1e-4)
+    tol_window      = get_config(config, "tol_window", 10000)
+    device          = get_config(config, "device", "cpu")
+    geometry        = get_config(config, "geometry", "euclidean")
+    radius          = get_config(config, "radius", 1)
+    norm_penalty    = get_config(config, "norm_penalty", 0)
+    seed            = int(config.get("seed", 1))
+    fit_mode        = get_config(config, "fit_mode", "alpha1")
+    alpha_test_frac = get_config(config, "alpha_test_frac", 0.5)
+    max_outer       = get_config(config, "max_outer", 15)
+    tol_log_alpha   = get_config(config, "tol_log_alpha", 0.05)
 
-    jobs = []  # (side_data_filename, embedding_filename, fit_seed)
+    # jobs: (side_data_name, embedding_name, fit_seed, final_seed, alpha_name)
+    jobs = []
     for rep in replicates:
         for side_label, worker_ids in (("A", rep["side_a"]), ("B", rep["side_b"])):
             side_data_name = f"rep{rep['replicate_id']}_side{side_label}.csv"
             write_filtered_csv(data_dir / side_data_name, fieldnames, rows_by_worker, worker_ids)
             embedding_name = f"embedding_rep{rep['replicate_id']}_side{side_label}.csv"
+            alpha_name = f"embedding_rep{rep['replicate_id']}_side{side_label}_alpha.csv"
             # Distinct, deterministic fit seed per (replicate, side); the
             # true split (replicate 0) uses seeds seed*2, seed*2+1 so it
-            # never collides with a null replicate's seeds.
+            # never collides with a null replicate's seeds. final_seed is
+            # offset far enough above the largest plausible fit_seed that
+            # it can never collide with one -- used only by fit_mode:
+            # "joint"'s production (final-final) restart, deliberately
+            # distinct from fit_seed (the warm-start/alpha-estimation seed)
+            # so that last restart isn't just re-running the warm start's
+            # own initialization.
             side_index = 0 if side_label == "A" else 1
             fit_seed = seed + rep["replicate_id"] * 2 + side_index
-            jobs.append((side_data_name, embedding_name, fit_seed))
+            final_seed = fit_seed + 10_000_000
+            jobs.append((side_data_name, embedding_name, fit_seed, final_seed, alpha_name))
 
     fixed_args = (
         f"condor_group_fit.R --triplet_data=$(side_data) --output=$(embedding_out) "
-        f"--d={d} --seed=$(fit_seed) "
+        f"--d={d} --seed=$(fit_seed) --final_seed=$(final_seed) --fit_mode={fit_mode} "
         f"--max_epochs={max_epochs} --tolerance={tolerance} --tol_window={tol_window} "
         f"--device={device} --geometry={geometry} --radius={radius} "
-        f"--norm_penalty={norm_penalty}"
+        f"--norm_penalty={norm_penalty} --alpha_test_frac={alpha_test_frac} "
+        f"--max_outer={max_outer} --tol_log_alpha={tol_log_alpha}"
     )
 
     def build_and_submit(jobs_subset):
@@ -431,7 +494,8 @@ def run_fit_stage(work_dir, replicates, fieldnames, rows, config, resources,
             resources=resources,
             initialdir=str(stage_dir),
             queue_statement=queue_from_block(
-                ["side_data", "embedding_out", "fit_seed"], jobs_subset
+                ["side_data", "embedding_out", "fit_seed", "final_seed"],
+                [(j[0], j[1], j[2], j[3]) for j in jobs_subset],
             ),
         )
         submit_and_wait(submit_path, stage_dir / "fit.log", "Stage 1 (embedding fits)")
@@ -439,11 +503,31 @@ def run_fit_stage(work_dir, replicates, fieldnames, rows, config, resources,
     submit_jobs_with_retry(stage_dir, jobs, output_col=1,
                             build_and_submit=build_and_submit,
                             label="Stage 1 (embedding fits)",
-                            batch_size=batch_size)
-    return stage_dir
+                            batch_size=batch_size,
+                            extra_outputs=lambda j: [stage_dir / j[4]])
+    return stage_dir, jobs
 
 
-def run_compare_stage(work_dir, stage1_dir, replicates, resources, container_image,
+def read_fit_alphas(stage_dir, jobs):
+    """Read each (replicate, side) job's companion "<embedding>_alpha.csv"
+    file (written by every condor_group_fit.R job, regardless of fit_mode --
+    see that script's header comment) into {(replicate_id, side): alpha}.
+    Pure local file reads -- no extra Condor job needed, since each side's
+    alpha is already sitting on disk from Stage 1."""
+    alphas = {}
+    for side_data_name, embedding_name, _fit_seed, _final_seed, alpha_name in jobs:
+        # side_data_name is "repN_sideX.csv" -- parse out (N, X) rather than
+        # re-deriving them from embedding_name/alpha_name's own naming, so
+        # this stays correct even if those naming conventions ever change.
+        match = re.match(r"rep(\d+)_side([AB])\.csv$", side_data_name)
+        replicate_id, side = int(match.group(1)), match.group(2)
+        with open(stage_dir / alpha_name, newline="") as f:
+            row = next(csv.DictReader(f))
+        alphas[(replicate_id, side)] = float(row["alpha"])
+    return alphas
+
+
+def run_compare_stage(work_dir, stage1_dir, replicates, m, resources, container_image,
                        batch_size=None):
     stage_dir = work_dir / "stage2_compare"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -471,7 +555,7 @@ def run_compare_stage(work_dir, stage1_dir, replicates, resources, container_ima
     fixed_args = (
         "condor_group_compare.R --embedding_a=$(embedding_a_name) "
         "--embedding_b=$(embedding_b_name) --output=$(output) "
-        "--replicate_id=$(replicate_id) --is_true=$(is_true)"
+        f"--replicate_id=$(replicate_id) --is_true=$(is_true) --m={m}"
     )
 
     def build_and_submit(jobs_subset):
@@ -506,7 +590,8 @@ def run_compare_stage(work_dir, stage1_dir, replicates, resources, container_ima
         results.append({
             "replicate_id": int(row["replicate_id"]),
             "is_true": row["is_true"] in ("TRUE", "True", "true"),
-            "correlation": float(row["correlation"]),
+            "procrustes_correlation": float(row["procrustes_correlation"]),
+            "bottom_m_mean_correlation": float(row["bottom_m_mean_correlation"]),
         })
     return results
 
@@ -539,6 +624,14 @@ def main():
     config["d"] = int(config["d"])
     if config["d"] < 1:
         sys.exit("params.yml's 'd' must be at least 1.")
+
+    fit_mode = get_config(config, "fit_mode", "alpha1")
+    if fit_mode not in ("alpha1", "joint"):
+        sys.exit(f"params.yml's 'fit_mode' must be 'alpha1' or 'joint'; got {fit_mode!r}")
+
+    m = int(get_config(config, "m", 10))
+    if m < 1:
+        sys.exit("params.yml's 'm' must be at least 1.")
 
     work_dir = Path(config.get("output_dir", "condor_group_diff_output")).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -579,27 +672,57 @@ def main():
 
     print(f"[condor_group_diff] {len(worker_ids)} participants: "
           f"{group_levels[0]}={n1}, {group_levels[1]}={n2}; "
-          f"n_permutations={n_permutations}, d={config['d']}")
+          f"n_permutations={n_permutations}, d={config['d']}, fit_mode={fit_mode}, m={m}")
 
     replicates = build_replicates(worker_ids, true_groups, n1, n2, n_permutations, seed)
 
-    stage1_dir = run_fit_stage(work_dir, replicates, fieldnames, rows,
-                               config, resources, container_image, batch_size=batch_size)
-    results = run_compare_stage(work_dir, stage1_dir, replicates, resources, container_image,
-                                 batch_size=batch_size)
+    stage1_dir, fit_jobs = run_fit_stage(work_dir, replicates, fieldnames, rows,
+                                         config, resources, container_image, batch_size=batch_size)
+    alphas = read_fit_alphas(stage1_dir, fit_jobs)
+    compare_results = run_compare_stage(work_dir, stage1_dir, replicates, m, resources,
+                                         container_image, batch_size=batch_size)
 
-    observed = next(r["correlation"] for r in results if r["is_true"])
-    null_values = [r["correlation"] for r in results if not r["is_true"]]
-    p_value = permutation_p_value(observed, null_values)
+    results = []
+    for row in compare_results:
+        rep_id = row["replicate_id"]
+        alpha_a = alphas[(rep_id, "A")]
+        alpha_b = alphas[(rep_id, "B")]
+        results.append({
+            **row,
+            "alpha_a": alpha_a,
+            "alpha_b": alpha_b,
+            "alpha_diff": alpha_a - alpha_b,
+        })
+
+    observed_corr = next(r["procrustes_correlation"] for r in results if r["is_true"])
+    null_corr = [r["procrustes_correlation"] for r in results if not r["is_true"]]
+    p_corr = permutation_p_value(observed_corr, null_corr)
+
+    observed_bottom_m = next(r["bottom_m_mean_correlation"] for r in results if r["is_true"])
+    null_bottom_m = [r["bottom_m_mean_correlation"] for r in results if not r["is_true"]]
+    p_bottom_m = permutation_p_value(observed_bottom_m, null_bottom_m)
+
+    observed_abs_alpha_diff = abs(next(r["alpha_diff"] for r in results if r["is_true"]))
+    null_abs_alpha_diff = [abs(r["alpha_diff"]) for r in results if not r["is_true"]]
+    p_alpha_diff = permutation_p_value_high(observed_abs_alpha_diff, null_abs_alpha_diff)
 
     write_csv(work_dir / "null_distribution.csv", results)
 
     summary = [{
-        "observed_correlation": observed,
-        "n_permutations": len(null_values),
-        "mean_null_correlation": statistics.fmean(null_values),
-        "sd_null_correlation": statistics.stdev(null_values) if len(null_values) > 1 else "",
-        "p_value": p_value,
+        "fit_mode": fit_mode,
+        "m": m,
+        "observed_procrustes_correlation": observed_corr,
+        "observed_bottom_m_mean_correlation": observed_bottom_m,
+        "observed_alpha_a": next(r["alpha_a"] for r in results if r["is_true"]),
+        "observed_alpha_b": next(r["alpha_b"] for r in results if r["is_true"]),
+        "observed_abs_alpha_diff": observed_abs_alpha_diff,
+        "n_permutations": len(null_corr),
+        "mean_null_procrustes_correlation": statistics.fmean(null_corr),
+        "mean_null_bottom_m_mean_correlation": statistics.fmean(null_bottom_m),
+        "mean_null_abs_alpha_diff": statistics.fmean(null_abs_alpha_diff),
+        "p_value_procrustes_correlation": p_corr,
+        "p_value_bottom_m_mean_correlation": p_bottom_m,
+        "p_value_alpha_diff": p_alpha_diff,
     }]
     write_csv(work_dir / "summary.csv", summary)
 
@@ -610,14 +733,28 @@ def main():
         f"config:               {args.params.resolve()}",
         f"group sizes:          {group_levels[0]}={n1}, {group_levels[1]}={n2}",
         f"d:                    {config['d']}",
+        f"fit_mode:             {fit_mode}",
+        f"m:                    {m}",
         f"n_permutations:       {n_permutations}",
-        f"observed_correlation: {observed}",
-        f"p_value:              {p_value}",
+        f"observed_procrustes_correlation:     {observed_corr}",
+        f"p_value (procrustes):                {p_corr}",
+        f"observed_bottom_m_mean_correlation:   {observed_bottom_m}",
+        f"p_value (bottom_m):                   {p_bottom_m}",
+        f"observed_abs_alpha_diff:              {observed_abs_alpha_diff}",
+        f"p_value (alpha_diff):                 {p_alpha_diff}",
         f"container_image:      {container_image}",
     ]
+    if fit_mode == "alpha1":
+        manifest.append(
+            "NOTE: fit_mode is 'alpha1' -- alpha is fixed to 1 for every side, so "
+            "alpha_diff is identically 0 for every replicate and its p-value above "
+            "is not meaningful. Set fit_mode: joint to make this statistic informative."
+        )
     (work_dir / "run_manifest.txt").write_text("\n".join(manifest) + "\n")
 
-    print(f"[condor_group_diff] observed_correlation={observed:.4f}  p_value={p_value:.4f}")
+    print(f"[condor_group_diff] procrustes_correlation={observed_corr:.4f} (p={p_corr:.4f})  "
+          f"bottom_{m}_mean_correlation={observed_bottom_m:.4f} (p={p_bottom_m:.4f})  "
+          f"abs_alpha_diff={observed_abs_alpha_diff:.4f} (p={p_alpha_diff:.4f})")
     print(f"[condor_group_diff] Done. Outputs written to {work_dir}/")
 
 

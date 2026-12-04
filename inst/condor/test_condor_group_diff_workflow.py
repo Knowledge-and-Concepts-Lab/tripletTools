@@ -175,6 +175,45 @@ class TestCsvHelpers(unittest.TestCase):
             self.assertEqual(labels, {"p1": "A", "p2": "A", "p3": "B"})
 
 
+class TestPermutationPValueHigh(unittest.TestCase):
+    def test_observed_above_all_nulls_gives_smallest_possible_p(self):
+        # High-tail variant used for |alpha_diff| -- opposite direction from
+        # permutation_p_value(): small p when observed sits in the extreme
+        # *high* tail.
+        p = gd.permutation_p_value_high(0.9, [0.1, 0.2, 0.3, 0.4])
+        self.assertAlmostEqual(p, 1 / 5)
+
+    def test_observed_below_all_nulls_gives_largest_possible_p(self):
+        p = gd.permutation_p_value_high(0.1, [0.5, 0.6, 0.7, 0.8])
+        self.assertAlmostEqual(p, 5 / 5)
+
+    def test_observed_equal_to_a_null_value_counts_as_extreme(self):
+        # null values >= 0.6: {0.6, 0.7} -> n_as_extreme=2, n=3 -> (1+2)/(1+3)
+        p = gd.permutation_p_value_high(0.6, [0.5, 0.6, 0.7])
+        self.assertAlmostEqual(p, 3 / 4)
+
+
+class TestReadFitAlphas(unittest.TestCase):
+    def test_reads_alpha_per_replicate_and_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [
+                ("rep0_sideA.csv", "embedding_rep0_sideA.csv", 1, 10000001, "embedding_rep0_sideA_alpha.csv"),
+                ("rep0_sideB.csv", "embedding_rep0_sideB.csv", 2, 10000002, "embedding_rep0_sideB_alpha.csv"),
+                ("rep1_sideA.csv", "embedding_rep1_sideA.csv", 3, 10000003, "embedding_rep1_sideA_alpha.csv"),
+            ]
+            for _src, _emb, _fs, _finals, alpha_name in jobs:
+                (stage_dir / alpha_name).write_text(
+                    "alpha,log_alpha,ci_lo,ci_hi,n_test_fit,n_alpha_test\n"
+                    "2.5,0.916,1.1,5.2,100,100\n"
+                )
+            alphas = gd.read_fit_alphas(stage_dir, jobs)
+            self.assertEqual(alphas[(0, "A")], 2.5)
+            self.assertEqual(alphas[(0, "B")], 2.5)
+            self.assertEqual(alphas[(1, "A")], 2.5)
+            self.assertNotIn((1, "B"), alphas)
+
+
 class TestSubmitJobsWithRetry(unittest.TestCase):
     """jobs here are simple (name, output_filename) tuples -- output_col=1 --
     since submit_jobs_with_retry() only ever reads/writes the output-filename
@@ -247,6 +286,47 @@ class TestSubmitJobsWithRetry(unittest.TestCase):
                                        build_and_submit=build_and_submit,
                                        label="test", batch_size=2)
             self.assertEqual(calls, [["0", "1"], ["2", "3"], ["4"]])
+
+    def test_extra_outputs_missing_triggers_retry(self):
+        # fit_mode: "joint"'s companion "<embedding>_alpha.csv" file is
+        # checked via extra_outputs -- a job whose main output lands fine
+        # but whose companion file doesn't must still be retried.
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [("a", "out_a.csv", "out_a_alpha.csv"),
+                    ("b", "out_b.csv", "out_b_alpha.csv")]
+            calls = []
+
+            def build_and_submit(jobs_subset):
+                calls.append([j[0] for j in jobs_subset])
+                for name, out, alpha_out in jobs_subset:
+                    (stage_dir / out).write_text("data\n")
+                    if name == "a" and len(calls) == 1:
+                        continue  # simulate "a"'s alpha companion never arriving on the first attempt
+                    (stage_dir / alpha_out).write_text("alpha\n1\n")
+
+            gd.submit_jobs_with_retry(stage_dir, jobs, output_col=1,
+                                       build_and_submit=build_and_submit,
+                                       label="test",
+                                       extra_outputs=lambda j: [stage_dir / j[2]])
+            self.assertEqual(calls, [["a", "b"], ["a"]])
+            self.assertTrue((stage_dir / "out_a_alpha.csv").exists())
+
+    def test_extra_outputs_none_behaves_exactly_as_before(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [("a", "out_a.csv")]
+            calls = []
+
+            def build_and_submit(jobs_subset):
+                calls.append(list(jobs_subset))
+                for _, out in jobs_subset:
+                    (stage_dir / out).write_text("data\n")
+
+            gd.submit_jobs_with_retry(stage_dir, jobs, output_col=1,
+                                       build_and_submit=build_and_submit,
+                                       label="test")
+            self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

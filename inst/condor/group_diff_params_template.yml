@@ -11,13 +11,21 @@
 # the tripletTools container image via HTCondor's container universe.
 #
 # What this tests: whether two participant groups' embeddings differ
-# reliably -- fits a separate group embedding for each true group, measures
-# their Procrustes correlation, and compares that to a null distribution
-# built from many random same-sized re-partitions of the pooled
-# participants. See group_difference_test()'s documentation (the local R
-# equivalent of this workflow) for the full rationale, including why null
-# partitions are drawn at the *same sizes* as the true groups rather than a
-# blanket 50/50 split.
+# reliably -- fits a separate group embedding for each true group and
+# compares that to a null distribution built from many random same-sized
+# re-partitions of the pooled participants. See group_difference_test()'s
+# documentation (the local R equivalent of this workflow, Procrustes
+# statistic only) for the full rationale, including why null partitions are
+# drawn at the *same sizes* as the true groups rather than a blanket 50/50
+# split.
+#
+# Three complementary statistics are computed for every replicate (see
+# condor_group_diff_workflow.py's own module docstring for the full
+# rationale of each): an aggregate Procrustes correlation across every
+# item, the mean correlation of the `m` most-discrepant items (localized
+# differences a large item set's aggregate correlation can dilute), and the
+# difference between the two sides' selected choice-model alphas (only
+# meaningful when fit_mode: joint, below).
 # ---------------------------------------------------------------------------
 
 # Directory (on the submit node) where all outputs are written: per-replicate
@@ -39,6 +47,17 @@ d: 5
 # total embedding fits = 2 * (1 + n_permutations). Total Condor jobs across
 # both stages = 3 * (1 + n_permutations) (2 fit jobs + 1 compare job per
 # replicate).
+#
+# fit_mode: joint multiplies each fit job's own wall-clock time, not the
+# job *count* above -- a real production (joint) fit on a 451-item/22k-
+# triplet dataset took roughly 6 hours per side (dominated by the
+# coordinate-ascent alpha-estimation step), vs. well under an hour for an
+# alpha1 fit of the same size. With enough free execute slots to run every
+# (replicate, side) job concurrently, total wall-clock for the whole run is
+# close to that one-side joint-fit duration regardless of n_permutations --
+# but real pool contention, fair-share limits, and the batch_size throttle
+# below can all push it well past that. Consider a smaller n_permutations
+# for a first joint-mode run.
 n_permutations: 999
 
 # Base random seed. Controls both which participants land in which
@@ -47,6 +66,44 @@ n_permutations: 999
 # training seed (derived per (replicate, side); see
 # condor_group_diff_workflow.py's build_replicates()/run_fit_stage()).
 seed: 1
+
+# How many most-discrepant items find_discrepant_items() scores for the
+# bottom_m_mean_correlation statistic. Fixed in advance (not chosen after
+# looking at the real data) so the statistic is a valid extreme-order-
+# statistic permutation test -- see condor_group_compare.R.
+m: 10
+
+# Which choice-model procedure each side's embedding is fit under -- see
+# condor_group_fit.R's header comment for the full step-by-step breakdown
+# of "joint" mode.
+#
+#   alpha1 (default): a single embedding fit at the crowd-kernel default
+#     (alpha = 1), matching a run from before joint alpha estimation
+#     existed in this package. Cheaper (one fit per side per replicate),
+#     but methodologically mismatched against a pair of real groups whose
+#     own production embeddings were fit via the full joint procedure
+#     below -- their estimated alphas may differ in ways a plain alpha = 1
+#     null distribution never has a chance to capture.
+#
+#   joint: runs the real production recipe (condor_workflow.py's stages
+#     3-5 / run_group_embedding_workflow()'s steps 2-4) for each side of
+#     each replicate: an alpha = 1 warm start, estimate_group_alpha()'s
+#     coordinate ascent, folding the alpha-profiling sub-pool back into
+#     training, then one production restart at the now-fixed alpha. Each
+#     side of each replicate is ONE Condor job doing all of this
+#     sequentially (no restart grid at any step -- one restart per step),
+#     so cost scales the same way as alpha1 in job *count*, just with a
+#     substantially longer per-job wall-clock time (dominated by the
+#     coordinate-ascent stage). This is also what makes the alpha_diff
+#     statistic meaningful -- alpha1 mode fixes alpha = 1 on both sides, so
+#     alpha_diff is identically 0 for every replicate.
+fit_mode: alpha1
+
+# --- Settings used only when fit_mode: joint (ignored otherwise; see
+# estimate_group_alpha()'s own documentation for what each one does) -----
+alpha_test_frac: 0.5
+max_outer: 15
+tol_log_alpha: 0.05
 
 # --- HTCondor settings -------------------------------------------------------
 condor:

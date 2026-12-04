@@ -102,6 +102,24 @@ Open `my_params.yml` and set at minimum:
   replicate, including the true split)
 - `seed` — controls both the random participant partitions and each
   embedding's own fitting seed
+- `fit_mode` — `alpha1` (default) or `joint`. `alpha1` fits each side at a
+  single crowd-kernel (alpha = 1) embedding, the original behavior. `joint`
+  instead runs the full production recipe per side per replicate (alpha = 1
+  warm start → `estimate_group_alpha()` coordinate ascent → fold the
+  alpha-profiling sub-pool back into training → one production restart at
+  the now-fixed alpha) — use this when the real groups being compared were
+  themselves fit this way, since a plain alpha = 1 null doesn't capture the
+  extra fitting variability the joint procedure introduces, or their
+  alphas are expected to differ. Substantially more expensive per job (see
+  `group_diff_params_template.yml`'s own comment for real timing) but the
+  same job *count*. See `condor_group_fit.R`'s header comment for the exact
+  step-by-step breakdown.
+- `m` — default 10; how many most-discrepant items
+  `find_discrepant_items()` scores for the `bottom_m_mean_correlation`
+  statistic (see "Statistics" below). Fix this before looking at the real
+  data's own discrepant-item ranking.
+- `alpha_test_frac` / `max_outer` / `tol_log_alpha` — only used when
+  `fit_mode: joint`; passed straight through to `estimate_group_alpha()`.
 - `condor.container_image` — defaults to `:latest`. If you've just pushed a
   change to the package and want to be certain you're running that exact
   build rather than risk a stale per-execute-node image cache, pin to the
@@ -126,6 +144,32 @@ all happens as Condor jobs, not in this process — it's safe to run directly
 on the access point inside a persistent session (`screen`/`tmux`/`nohup`)
 rather than as a Condor job itself.
 
+## Statistics
+
+Three complementary statistics are computed for every replicate and
+compared against the same null distribution (the `1 + n_permutations`
+replicates from Stage 1/2):
+
+- **`procrustes_correlation`** — a single aggregate Procrustes correlation
+  across every item (`1 - get.rep.dist()`'s distance). Tested low-tail: the
+  true split's correlation unusually *low* relative to random partitions
+  is evidence the groups differ. Can be diluted on a large item set if
+  only a small subset of items actually differ.
+- **`bottom_m_mean_correlation`** — mean correlation of the `m`
+  most-discrepant items (`find_discrepant_items()`, no shared
+  alignment/rotation step, so one bad item can't distort every other
+  item's score the way it can for a Procrustes fit). Also tested low-tail.
+  A complementary, localized-difference statistic — useful when a real
+  difference is concentrated in a handful of items rather than spread
+  across the whole representation.
+- **`alpha_diff`** (`alpha_a - alpha_b`) — the two sides' selected
+  choice-model alphas. Only meaningful with `fit_mode: joint` (`alpha1`
+  fixes alpha = 1 on both sides, so this is identically 0 for every
+  replicate). Tested **high**-tail on `abs(alpha_diff)` — the opposite
+  direction from the other two statistics: a genuine difference in
+  choice-model shape should make the true split's `|alpha_diff|` unusually
+  *large* relative to random partitions, not small.
+
 ## Outputs
 
 Written to `output_dir` (default `condor_group_diff_output/`, set in
@@ -134,10 +178,11 @@ Written to `output_dir` (default `condor_group_diff_output/`, set in
 | File | Contents |
 |---|---|
 | `stage1_fit/embedding_repN_side{A,B}.csv` | Every fitted embedding (true split = replicate 0) |
-| `stage2_compare/compare_N.csv` | Each replicate's Procrustes correlation |
-| `null_distribution.csv` | All `1 + n_permutations` correlations, with an `is_true` flag |
-| `summary.csv` | `observed_correlation`, `p_value`, and null-distribution mean/SD |
-| `run_manifest.txt` | Group sizes, `d`, `n_permutations`, the final result, container image, for provenance |
+| `stage1_fit/embedding_repN_side{A,B}_alpha.csv` | Each side's selected alpha (fixed at 1 when `fit_mode: alpha1`) |
+| `stage2_compare/compare_N.csv` | Each replicate's `procrustes_correlation`/`bottom_m_mean_correlation` |
+| `null_distribution.csv` | All `1 + n_permutations` replicates' statistics (including `alpha_a`/`alpha_b`/`alpha_diff`), with an `is_true` flag |
+| `summary.csv` | Observed values, null-distribution means, and p-values for all three statistics |
+| `run_manifest.txt` | Group sizes, `d`, `fit_mode`, `m`, `n_permutations`, the final results, container image, for provenance |
 
 ## Troubleshooting
 
