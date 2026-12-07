@@ -136,11 +136,18 @@ cloned `inst/condor/`:
     cp params_template.yml my_params.yml   # or group_diff_params_template.yml / individual_embeddings_params_template.yml
     ```
 
-3.  **Run the driver script.** Since it only *orchestrates* — every
-    actual embedding fit or comparison runs as its own Condor job, not
-    in this process — it’s safe to run directly on the access point
-    inside a persistent session (`screen`/`tmux`/`nohup`) rather than as
-    a Condor job itself:
+3.  **Run the driver script inside a persistent session
+    (`screen`/`tmux`/`nohup`), not a plain foreground shell.** The
+    driver only *orchestrates* — every actual embedding fit or
+    comparison runs as its own Condor job, tracked by `condor`’s own
+    daemons independently of this script — but the driver itself is just
+    an ordinary process on the submit node. If it’s sitting in a plain
+    SSH shell and that connection drops, the shell is normally sent
+    `SIGHUP`, which it forwards to the driver, killing it — even though
+    the Condor jobs it already submitted keep running untouched. See
+    [Resuming after the driver itself
+    dies](#resuming-after-the-driver-itself-dies) below for what to do
+    if this happens anyway.
 
     ``` bash
     python3 condor_workflow.py triplet_data.csv my_params.yml
@@ -419,6 +426,64 @@ point it’s more likely a real, persistent problem (e.g. a genuinely bad
 `request_memory`/`request_disk`, or a bad container tag) than bad luck
 with execute nodes, and worth looking at directly (`condor_q -held`,
 `condor_q -better-analyze <jobid>`) before releasing it again by hand.
+
+------------------------------------------------------------------------
+
+## Resuming after the driver itself dies
+
+This is a different failure mode from everything above: not a Condor job
+going held or stuck, but the **orchestrator script itself**
+(e.g. `condor_workflow.py`) dying — most commonly because it was left
+running in a plain foreground SSH shell and the connection dropped.
+`SIGHUP` from the dropped terminal propagates to the shell and then to
+the still-running driver process, killing it, even though every Condor
+job it already submitted is tracked independently by `condor`’s own
+`schedd` and keeps running untouched. The result, confirmed on a real
+deployment: Stage 1’s 200 jobs all finished cleanly overnight, but
+nothing was left alive to notice and move on to Stage 2 — the run just
+sat there with no process running and no error.
+
+**The fix is to just rerun the exact same command.**
+`condor_workflow.py` checks, stage by stage, which jobs’ expected output
+files already exist before submitting anything — a stage where
+everything is already done submits nothing at all to Condor, and a stage
+where only some jobs finished before the driver died resubmits only the
+missing ones. In practice this means a dead driver is never a reason to
+start over: rerunning picks up exactly where it left off, at whatever
+granularity the interruption happened to catch it.
+
+``` bash
+python3 condor_workflow.py triplet_data.csv my_params.yml
+```
+
+You’ll see this in the driver’s own output as e.g.:
+
+    [condor_workflow] Resuming from existing output in /home/user/condor_output/ (inputs match run_inputs.txt).
+    [condor_workflow] Stage 1 (dimensionality): all 80 output(s) already present -- resuming past this batch without submitting anything.
+    [condor_workflow] Stage 2 (learning curve): 37 of 100 output(s) already present (resuming) -- submitting the remaining 63.
+
+**A small safety check comes with this.** The first time a given
+`output_dir` is used, the driver records an md5 of both
+`triplet_data.csv` and the params file in `run_inputs.txt` inside it;
+every later invocation (including a genuine resume) checks that the
+files it was just given still match. This exists to catch pointing a
+*different* dataset or config at the same `output_dir` by accident —
+which, without the check, would silently mix stage output fit on one
+dataset with another instead of giving a clear error. If you really do
+want to restart a given `output_dir` from scratch (not resume it), pass
+`--fresh`, which deletes its existing content first:
+
+``` bash
+python3 condor_workflow.py triplet_data.csv my_params.yml --fresh
+```
+
+**This is specific to `condor_workflow.py`** (the workflow this section
+covers) as of this writing — the other three workflows in this vignette
+don’t yet have the same resume check built into their own
+`submit_jobs_with_retry()` copies, so for those, the safest option if
+their driver dies is still a persistent session
+(`screen`/`tmux`/`nohup`) in the first place, as recommended in step 3
+above.
 
 ------------------------------------------------------------------------
 

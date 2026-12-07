@@ -4145,3 +4145,103 @@ back to the returned matrices.
     re-verified against a real run the way the
     dimensionality/joint-manifold workflow READMEs were after their own
     first real deployments).
+- **`inst/condor/condor_group_diff_aggregate_local.R`** (new) – a
+  standalone, Condor-free recovery script for exactly the scenario where
+  one or a few `fit_mode: "joint"` replicates are taking far longer than
+  the rest (a real production run hit a single replicate still running
+  after 2+ days while the other 99 had long finished) and the user
+  doesn’t want the whole analysis blocked on them. Reimplements
+  `condor_group_compare.R`‘s per-replicate statistics and
+  `condor_group_diff_workflow.py`’s `main()`-level aggregation/p-value
+  logic purely in R, reading directly from a locally-downloaded copy of
+  the real run’s `stage1_fit/` directory; any replicate missing one or
+  both sides’ embedding/alpha files is skipped and reported, not
+  silently dropped, and the written `run_manifest.txt` is honest about
+  whether the result reflects every discovered replicate or only a
+  partial subset (the wording is conditional on whether anything was
+  actually skipped, not a fixed “this is partial” message regardless).
+  Core logic lives in one callable function,
+  `aggregate_group_diff_stage1(stage1_dir, m, output_dir)`, sourceable
+  directly from an interactive R session; a CLI entry point at the
+  bottom (guarded by `if (!interactive())`, only active when the file is
+  actually `Rscript`’d with arguments) preserves the usual
+  `Rscript ... --args` convention for parity with the rest of
+  `inst/condor/`.
+- **Real incident: an overnight `condor_workflow.py` run completed Stage
+  1 (all 80 jobs) but never reached Stage 2, with no Condor jobs running
+  and no error anywhere.** Root cause, confirmed directly (`ps aux` on
+  the submit node showed no `condor_workflow.py` process at all): the
+  orchestrator script was running in a plain foreground SSH shell;
+  `disown`-ing it after `Ctrl-Z`/`bg` was tried as a stopgap and still
+  didn’t survive the actual overnight disconnect. This is a structurally
+  different failure from every other resilience fix in this file (held
+  jobs, empty-output file-transfer races) – those all assume the
+  *driver* keeps running and only a Condor *job* misbehaves. Here the
+  driver itself is just an ordinary process on the submit node, not a
+  Condor job, so it has no protection from `submit_and_wait()`’s own
+  held-job polling at all; when its controlling terminal hangs up, the
+  shell forwards `SIGHUP` to it and it dies, while the Condor jobs it
+  already submitted keep running untouched (they’re tracked by
+  `condor`’s own `schedd`, independent of the submitting process).
+  - **Fixed with real resume support, not just better advice to use
+    `tmux`/`nohup`.** `submit_jobs_with_retry()` (used by every
+    job-dispatching stage: dimensionality, learning curve, final, alpha,
+    final-final, report) now filters out jobs whose expected output
+    already exists (non-empty) *before* its first submission attempt,
+    not just between retries – previously it always called
+    `build_and_submit()` once unconditionally on the full job list even
+    when some or all of those jobs’ outputs were already sitting on disk
+    from an earlier, interrupted invocation. A stage where every job
+    already has valid output now submits nothing to Condor at all; a
+    stage where only some finished before the driver died resubmits only
+    the genuinely missing ones. Net effect: rerunning the exact same
+    `python3 condor_workflow.py <data> <params>` command after the
+    driver dies resumes from wherever the Condor jobs themselves
+    actually got to, rather than needing anything special.
+  - **One real correctness risk this introduces, guarded against
+    directly**: silently “resuming” `output_dir` against a *different*
+    `triplet_data.csv`/params file than whatever its existing stage
+    output was actually fit from would mix results from two unrelated
+    runs with no error at all – the same class of near-miss already
+    documented for `condor_joint_manifold_workflow.py`’s own
+    `worker_ids.txt`/`item_order.txt` resume guard above, just here
+    guarded via a plain whole-file md5 (`check_resume_inputs()`) of both
+    input files instead of a derived ordering, since this workflow’s
+    “identity” is the two raw input files themselves. Written to a new
+    `run_inputs.txt` in `output_dir` the first time, checked on every
+    subsequent invocation; a mismatch exits with a clear error rather
+    than continuing. New `--fresh` CLI flag deletes `output_dir`
+    entirely and starts over when a genuine from-scratch restart (not a
+    resume) is wanted.
+  - Verified with 10 new Python unit tests (`test_condor_workflow.py`,
+    51 total, up from 41): three new `TestSubmitJobsWithRetry` cases
+    (all-already-present submits nothing; partially-present submits only
+    the missing subset, on the very first attempt not just a later
+    retry; a zero-byte placeholder file still counts as missing, not
+    done) plus `TestFileMd5`/`TestCheckResumeInputs` covering the md5
+    helper directly and every branch of the resume-input guard (first
+    run writes `run_inputs.txt` and doesn’t exit; matching resume
+    doesn’t exit; a changed `triplet_data`/params file each
+    independently trigger a refusal to resume; `--fresh` bypasses a
+    mismatch and rewrites the recorded hashes). All 41 pre-existing
+    tests pass unchanged, confirming the change is additive (every
+    existing test starts from an empty temp directory, so the new
+    “already present” pre-filter is a no-op for them). Consistent with
+    this file’s own established scope for this test suite, `main()`’s
+    own control flow is not separately unit-tested.
+  - **Scoped to `condor_workflow.py` only, not the other three/five
+    orchestrators** – the user’s immediate, confirmed need (this exact
+    run really was `condor_workflow.py`, not
+    `condor_group_diff_workflow.py`, despite the triggering
+    investigation starting there) – though the same
+    `submit_jobs_with_retry()` pre-filtering approach would generalize
+    directly to the others’ own copies if the same need comes up for
+    them.
+  - `vignettes/condor_workflows_vignette.Rmd` gained a new “Resuming
+    after the driver itself dies” section (right after the existing “A
+    job goes held mid-run” section, same style/placement) explaining the
+    failure mode, the fix, and `--fresh`, plus a pointer to it from the
+    general-deployment-procedure step that recommends running the driver
+    in a persistent session in the first place. Re-knit
+    ([`knitr::knit()`](https://rdrr.io/pkg/knitr/man/knit.html)) to
+    confirm it still builds.
