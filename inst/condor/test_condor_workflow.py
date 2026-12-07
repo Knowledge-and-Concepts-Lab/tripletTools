@@ -349,6 +349,156 @@ class TestSubmitJobsWithRetry(unittest.TestCase):
             )
             self.assertEqual(calls, [["0", "1"], ["2", "3"], ["4"]])
 
+    def test_resume_all_outputs_already_present_submits_nothing(self):
+        """The resume path: if a prior invocation already produced every
+        job's output (e.g. the Condor jobs finished on their own after the
+        orchestrator process itself died -- see the real SSH-disconnect
+        incident in vignette("condor_workflows_vignette")), rerunning this
+        stage must not call build_and_submit() at all."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [("a",), ("b",)]
+            for (name,) in jobs:
+                (stage_dir / f"out_{name}.csv").write_text("already here\n")
+            calls = []
+
+            def build_and_submit(jobs_subset):
+                calls.append(list(jobs_subset))
+
+            cw.submit_jobs_with_retry(
+                stage_dir, jobs, output_path_fn=lambda j: stage_dir / f"out_{j[0]}.csv",
+                build_and_submit=build_and_submit, label="test",
+            )
+            self.assertEqual(calls, [])
+
+    def test_resume_partial_outputs_present_submits_only_the_missing_ones(self):
+        """Same resume path, but only some of a stage's jobs finished
+        before the orchestrator died -- only the genuinely missing ones
+        should be (re)submitted, on the very first attempt, not just on a
+        later retry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [("a",), ("b",), ("c",)]
+            (stage_dir / "out_a.csv").write_text("already here\n")
+            calls = []
+
+            def build_and_submit(jobs_subset):
+                calls.append([j[0] for j in jobs_subset])
+                for (name,) in jobs_subset:
+                    (stage_dir / f"out_{name}.csv").write_text("data\n")
+
+            cw.submit_jobs_with_retry(
+                stage_dir, jobs, output_path_fn=lambda j: stage_dir / f"out_{j[0]}.csv",
+                build_and_submit=build_and_submit, label="test",
+            )
+            self.assertEqual(calls, [["b", "c"]])
+
+    def test_resume_an_empty_placeholder_file_still_counts_as_missing(self):
+        """Mirrors the existing "simulates the failure" convention elsewhere
+        in this file (an empty/zero-byte file is how a failed transfer looks,
+        not a real result) -- a zero-byte output must still be treated as
+        missing on resume, not as already-done."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp)
+            jobs = [("a",), ("b",)]
+            (stage_dir / "out_a.csv").write_text("real data\n")
+            (stage_dir / "out_b.csv").touch()  # zero-byte -- looks done but isn't
+            calls = []
+
+            def build_and_submit(jobs_subset):
+                calls.append([j[0] for j in jobs_subset])
+                for (name,) in jobs_subset:
+                    (stage_dir / f"out_{name}.csv").write_text("data\n")
+
+            cw.submit_jobs_with_retry(
+                stage_dir, jobs, output_path_fn=lambda j: stage_dir / f"out_{j[0]}.csv",
+                build_and_submit=build_and_submit, label="test",
+            )
+            self.assertEqual(calls, [["b"]])
+
+
+class TestFileMd5(unittest.TestCase):
+    def test_same_content_same_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "a.csv"
+            p2 = Path(tmp) / "b.csv"
+            p1.write_text("hello\nworld\n")
+            p2.write_text("hello\nworld\n")
+            self.assertEqual(cw.file_md5(p1), cw.file_md5(p2))
+
+    def test_different_content_different_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "a.csv"
+            p2 = Path(tmp) / "b.csv"
+            p1.write_text("hello\n")
+            p2.write_text("goodbye\n")
+            self.assertNotEqual(cw.file_md5(p1), cw.file_md5(p2))
+
+
+class TestCheckResumeInputs(unittest.TestCase):
+    """Guards resume (see TestSubmitJobsWithRetry above) against silently
+    continuing against a DIFFERENT triplet_data/params than whatever
+    output_dir was actually fit from -- the same class of near-miss
+    documented for condor_joint_manifold_workflow.py's own
+    worker_ids.txt/item_order.txt resume guard in CLAUDE.md, just applied
+    here via a whole-file md5 of the two input files instead."""
+
+    def _make_inputs(self, tmp, triplet_text="a,b,c\n1,2,3\n", params_text="seed: 1\n"):
+        triplet_path = Path(tmp) / "triplet_data.csv"
+        params_path = Path(tmp) / "params.yml"
+        triplet_path.write_text(triplet_text)
+        params_path.write_text(params_text)
+        return triplet_path, params_path
+
+    def test_first_run_writes_run_inputs_and_does_not_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "out"
+            work_dir.mkdir()
+            triplet_path, params_path = self._make_inputs(tmp)
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+            self.assertTrue((work_dir / "run_inputs.txt").exists())
+
+    def test_matching_resume_does_not_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "out"
+            work_dir.mkdir()
+            triplet_path, params_path = self._make_inputs(tmp)
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+            # Second call, same inputs -- should resume cleanly, no exit.
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+
+    def test_mismatched_triplet_data_refuses_to_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "out"
+            work_dir.mkdir()
+            triplet_path, params_path = self._make_inputs(tmp)
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+            triplet_path.write_text("a,b,c\n9,9,9\n9,9,9\n")  # different dataset
+            with self.assertRaises(SystemExit):
+                cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+
+    def test_mismatched_params_refuses_to_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "out"
+            work_dir.mkdir()
+            triplet_path, params_path = self._make_inputs(tmp)
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+            params_path.write_text("seed: 2\n")  # different config
+            with self.assertRaises(SystemExit):
+                cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+
+    def test_fresh_bypasses_mismatch_and_rewrites_run_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "out"
+            work_dir.mkdir()
+            triplet_path, params_path = self._make_inputs(tmp)
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=False)
+            triplet_path.write_text("a,b,c\n9,9,9\n9,9,9\n")
+            # fresh=True must not raise even though inputs now differ.
+            cw.check_resume_inputs(work_dir, triplet_path, params_path, fresh=True)
+            recorded = (work_dir / "run_inputs.txt").read_text()
+            self.assertIn(cw.file_md5(triplet_path), recorded)
+
 
 class TestRunFinalStage(unittest.TestCase):
     """End-to-end test of run_final_stage()'s job-grid restructuring (one

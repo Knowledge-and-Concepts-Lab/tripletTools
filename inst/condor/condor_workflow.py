@@ -30,13 +30,31 @@ tripletTools container image via HTCondor's container universe -- no R
 installation is needed on the submit node, only Python and this script.
 
 Usage:
-    python3 condor_workflow.py <triplet_data.csv> <params.yml>
+    python3 condor_workflow.py <triplet_data.csv> <params.yml> [--fresh]
 
 <triplet_data.csv> must be a combined CSV in the format get.combined()
 reads (one row per triplet judgment, with a worker_id column). See
 inst/extdata/icon_all_triplets.csv for an example.
 
 <params.yml> follows params_template.yml in this same directory.
+
+Resuming a run: this script is itself an ordinary process on the submit
+node, not a Condor job -- if it dies (e.g. an SSH session dropping without
+the process having been detached via nohup/tmux/screen/disown) while
+blocked waiting on a stage, the Condor jobs it already submitted keep
+running regardless (they're tracked by condor's own schedd, not by this
+script), but nothing is left to notice they finished and move on to the
+next stage. Simply rerunning the exact same command resumes rather than
+restarting: submit_jobs_with_retry() checks each job's expected output
+before submitting anything, so already-finished jobs (from this run or an
+earlier, interrupted invocation) are left alone and only genuinely
+missing ones are (re)submitted -- a stage with everything already present
+submits nothing at all. A small run_inputs.txt (written in output_dir the
+first time) records an md5 of <triplet_data.csv>/<params.yml> and is
+checked on every resume, refusing to continue if they don't match
+whatever output_dir was actually fit from, to avoid silently mixing stage
+output from two different runs. Pass --fresh to deliberately wipe
+output_dir and start over from scratch instead.
 
 random_state derivation matches estimate_dimensionality()/
 estimate_learning_curve() exactly, so results are directly comparable to
@@ -63,6 +81,7 @@ condor_fit.R's header comment for why this exists.
 """
 import argparse
 import csv
+import hashlib
 import math
 import re
 import shutil
@@ -137,6 +156,66 @@ def condor_arg(value):
     if value is None:
         return "NA"
     return str(value)
+
+
+def file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_resume_inputs(work_dir, triplet_data_path, params_path, fresh):
+    """Guards the resume behavior submit_jobs_with_retry() now provides
+    (rerunning this script against an output_dir that already has some
+    stage output picks up where it left off instead of resubmitting
+    everything) against silently resuming against DIFFERENT inputs than
+    whatever already-present output was actually fit from -- e.g. pointing
+    a second, unrelated dataset at the same output_dir by mistake. Same
+    rationale as condor_joint_manifold_workflow.py's own worker_ids.txt/
+    item_order.txt resume guard, just keyed on a whole-file md5 instead of
+    a derived ordering, since this workflow's "identity" is the raw input
+    files themselves rather than a derived worker/item order.
+
+    `fresh=True` (the --fresh CLI flag) bypasses the check and (re)writes
+    run_inputs.txt to match the current inputs -- used after work_dir has
+    already been wiped by the caller for a deliberate from-scratch restart.
+    """
+    inputs_path = work_dir / "run_inputs.txt"
+    current_triplet_md5 = file_md5(triplet_data_path)
+    current_params_md5 = file_md5(params_path)
+
+    if fresh or not inputs_path.exists():
+        inputs_path.write_text(
+            f"triplet_data: {triplet_data_path}\n"
+            f"triplet_data_md5: {current_triplet_md5}\n"
+            f"params: {params_path}\n"
+            f"params_md5: {current_params_md5}\n"
+        )
+        return
+
+    prior = {}
+    for line in inputs_path.read_text().splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            prior[k.strip()] = v.strip()
+
+    if prior.get("triplet_data_md5") != current_triplet_md5 or \
+       prior.get("params_md5") != current_params_md5:
+        sys.exit(
+            f"{work_dir} already contains output fit from a DIFFERENT "
+            "triplet_data and/or params file than the ones just passed in "
+            "-- refusing to resume, since that would silently mix stage "
+            "output fit on one dataset/config with a different one.\n"
+            f"Recorded inputs: {inputs_path}\n"
+            "Point to a fresh output_dir for this new run, or pass --fresh "
+            "if you really do want to restart THIS output_dir from scratch "
+            "(deletes its existing content and resubmits every stage)."
+        )
+
+    print(f"[condor_workflow] Resuming from existing output in {work_dir}/ "
+          "(inputs match run_inputs.txt).")
 
 
 # ---------------------------------------------------------------------------
@@ -319,20 +398,41 @@ def submit_jobs_with_retry(stage_dir, jobs, output_path_fn, build_and_submit, la
     directly reduces how often this failure mode is triggered rather than
     just cleaning up after it. Default `None` preserves the original
     single-submission behavior.
+
+    This is also this workflow's resume mechanism: jobs whose expected
+    output already exists (non-empty) are filtered out *before* the first
+    submission attempt, not just between retries -- so if a prior
+    invocation of condor_workflow.py already submitted some or all of a
+    stage's jobs and the orchestrator process itself then died (e.g. an
+    SSH disconnect killing a foreground/disowned-but-not-fully-detached
+    process -- the Condor jobs themselves keep running regardless, since
+    they're tracked by condor's own schedd, not by this script), rerunning
+    the same command resubmits only whatever's still genuinely missing. If
+    every job in a batch already has valid output, nothing is submitted to
+    Condor at all for that batch.
     """
     batches = [jobs] if not batch_size else [
         jobs[i:i + batch_size] for i in range(0, len(jobs), batch_size)
     ]
 
     for batch_num, batch in enumerate(batches, start=1):
-        remaining = batch
+        batch_note = f" (batch {batch_num}/{len(batches)})" if batch_size else ""
+        remaining = [j for j in batch
+                     if not output_path_fn(j).exists() or output_path_fn(j).stat().st_size == 0]
+        if not remaining:
+            print(f"[condor_workflow] {label}{batch_note}: all {len(batch)} output(s) "
+                  "already present -- resuming past this batch without submitting anything.")
+            continue
+        if len(remaining) < len(batch):
+            print(f"[condor_workflow] {label}{batch_note}: {len(batch) - len(remaining)} of "
+                  f"{len(batch)} output(s) already present (resuming) -- submitting the "
+                  f"remaining {len(remaining)}.")
         for attempt in range(1, max_retries + 2):
             build_and_submit(remaining)
             missing = [j for j in remaining
                        if not output_path_fn(j).exists() or output_path_fn(j).stat().st_size == 0]
             if not missing:
                 break
-            batch_note = f" (batch {batch_num}/{len(batches)})" if batch_size else ""
             print(f"[condor_workflow] {label}{batch_note}: {len(missing)} of "
                   f"{len(remaining)} output(s) missing/empty after attempt "
                   f"{attempt} -- retrying")
@@ -856,6 +956,12 @@ def main():
     parser.add_argument("triplet_data", type=Path,
                          help="Combined CSV in the format get.combined() reads")
     parser.add_argument("params", type=Path, help="YAML config file")
+    parser.add_argument(
+        "--fresh", action="store_true",
+        help="Delete any existing output_dir content and start over from "
+             "scratch, instead of resuming from whatever stage output is "
+             "already there (the default).",
+    )
     args = parser.parse_args()
 
     if not args.triplet_data.exists():
@@ -873,8 +979,13 @@ def main():
     # so anything that must still mean "relative to here" has to be made
     # absolute before it reaches write_submit_file().
     work_dir = Path(config.get("output_dir", "condor_output")).resolve()
+    if args.fresh and work_dir.exists():
+        print(f"[condor_workflow] --fresh: removing existing {work_dir}/ and starting over.")
+        shutil.rmtree(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     args.triplet_data = args.triplet_data.resolve()
+    args.params = args.params.resolve()
+    check_resume_inputs(work_dir, args.triplet_data, args.params, args.fresh)
 
     seed         = int(config.get("seed", 1))
     geometry     = config.get("geometry", "euclidean")
